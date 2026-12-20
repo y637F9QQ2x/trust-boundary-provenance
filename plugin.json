@@ -1,0 +1,30 @@
+{
+  "pluginmetadataversion": 2,
+  "name": "Trust-Boundary Provenance Map",
+  "type": [
+    "helper"
+  ],
+  "api": [
+    "python3"
+  ],
+  "description": "Per-handler input source trust-tier and boundary-read map",
+  "longdescription": "Reads the structured analysis the research workflow exports from Binary Ninja (per handler: the input sources with their provenance signals and the forward-reach to each consuming operation) and builds a reusable per-handler trust-tier and boundary-read map. It composes facts the caller supplies; it parses no bytes and performs no action.\n\n## Features\n\n- Classifies every input source into one of four ordered trust tiers (wire-untrusted, authenticated-caller, locally-derived, constant), plus an explicit unknown for a source whose provenance is not established.\n- Forward-reaches each source to its consuming operations and records, per edge, whether a revalidation (an access check, a re-authentication, a sanitizer, or a bounds/canonicalization check) intervenes.\n- Flags a boundary read: a boundary-tier source consumed at an operation with no intervening revalidation.\n- Emits one provenance row per handler (exposure verdict, score, sources with tiers, boundary reads, revalidated reads, unresolved sources) across every handler present.\n- Detection only: it maps where untrusted data is consumed without revalidation and emits no exploit.\n\n## Usage\n\nUse the commands in `Plugins > Trust-Boundary Provenance Map`: Build Trust-Boundary Provenance Map... (load an exported component JSON and show the report), Build Provenance Map from View Metadata, and Export Provenance Map... (write the full map as JSON). Settings are under `Settings > Trust-Boundary Provenance Map`.",
+  "license": {
+    "name": "MIT",
+    "text": "MIT License\n\nCopyright (c) 2026 Kazuma Matsumoto\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
+  },
+  "platforms": [
+    "Darwin",
+    "Linux",
+    "Windows"
+  ],
+  "installinstructions": {
+    "Darwin": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Linux": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Windows": "Install via the Extension Manager (Plugins > Manage Extensions)."
+  },
+  "dependencies": {},
+  "version": "1.0.0",
+  "author": "Kazuma Matsumoto",
+  "minimumbinaryninjaversion": 10601
+}

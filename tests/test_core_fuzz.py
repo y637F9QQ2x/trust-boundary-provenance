@@ -174,3 +174,41 @@ def test_max_length_many_token_names_are_bounded_functionally():
     limits = Limits(max_handlers=64, max_sources=8, max_reaches=64, max_name_len=4096, max_work=100000)
     with pytest.raises(LimitError):
         build_provenance_map({"handlers": [handler] * 64}, limits=limits)
+
+
+_PIECES = ["[in]", "[in,", "out]", "[", "]", "in", "const", "volatile", "*", "&", "wchar_t", "FC_", "C_WSTRING",
+           "BIND_CONTEXT", "_", "-", " ", "hard-coded", "client-supplied", "caller-sid", "server-side",
+           "registry-read", "HKCU", "IOCTL", "irp", "alpc", "lpc", "user mode", "wire", "token", "constant",
+           "unauthenticated", "\x00", "\u00e9", "|", "\n", "A" * 50]
+
+
+def test_fuzz_descriptor_pieces_classify_totally():
+    from trust_boundary_provenance.core.model import TrustTier
+
+    rng = random.Random(0xC0FFEE)
+    for _ in range(MUTATIONS):
+        kind = "".join(rng.choice(_PIECES) for _ in range(rng.randint(0, 8)))
+        origin = "".join(rng.choice(_PIECES) for _ in range(rng.randint(0, 8)))
+        name = "".join(rng.choice(_PIECES) for _ in range(rng.randint(0, 3)))
+        tier, reasons = classify_source(name, kind, origin, None, bool(rng.getrandbits(1)))
+        assert isinstance(tier, TrustTier) and reasons
+
+
+def test_fuzz_partial_reports_render_or_raise_parse_error():
+    from trust_boundary_provenance.core.reach import analyze_component
+    from trust_boundary_provenance.core.report import markdown_report, plaintext_report, report_to_dict
+
+    rng = random.Random(0xB0D6E7)
+    limits = Limits(max_handlers=64, max_sources=32, max_reaches=32, max_name_len=256, max_work=60)
+    for _ in range(MUTATIONS):
+        candidate = _value(rng, depth=4)
+        if isinstance(candidate, dict) and rng.random() < 0.5:
+            candidate = dict(candidate, handlers=[_value(rng, depth=3) for _ in range(rng.randint(0, 6))])
+        try:
+            report = analyze_component(candidate, limits=limits, partial_on_budget=True,
+                                       treat_unknown_as_untrusted=bool(rng.getrandbits(1)))
+        except ParseError:
+            continue
+        assert isinstance(json.loads(json.dumps(report_to_dict(report))), dict)
+        assert markdown_report(report, "T", include_unexposed=True).endswith("\n")
+        assert plaintext_report(report, "T", include_unexposed=True).endswith("\n")

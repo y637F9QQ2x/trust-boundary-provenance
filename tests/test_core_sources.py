@@ -136,3 +136,114 @@ def test_short_constant_hints_do_not_match_inside_words(origin):
 @pytest.mark.parametrize("origin, kind", [("imm", ""), ("const", ""), ("", "const"), ("imm operand", "")])
 def test_short_constant_hints_match_as_whole_tokens(origin, kind):
     assert classify_source("x", kind=kind, origin=origin)[0] == TrustTier.CONSTANT
+
+
+# --- punctuated hints fold like the descriptor (they could never match before) ---------------
+
+
+@pytest.mark.parametrize("origin, tier", [
+    ("[in] parameter", TrustTier.WIRE_UNTRUSTED),
+    ("[in, out] field", TrustTier.WIRE_UNTRUSTED),
+    ("client-supplied path", TrustTier.WIRE_UNTRUSTED),
+    ("client_supplied path", TrustTier.WIRE_UNTRUSTED),
+    ("in-param", TrustTier.WIRE_UNTRUSTED),
+    ("in_param", TrustTier.WIRE_UNTRUSTED),
+    ("hard-coded", TrustTier.CONSTANT),
+    ("caller-sid", TrustTier.AUTHENTICATED_CALLER),
+    ("caller_sid", TrustTier.AUTHENTICATED_CALLER),
+    ("session-token", TrustTier.AUTHENTICATED_CALLER),
+    ("security-context", TrustTier.AUTHENTICATED_CALLER),
+    ("server-side state", TrustTier.LOCALLY_DERIVED),
+    ("server_side state", TrustTier.LOCALLY_DERIVED),
+    ("registry-read from HKLM", TrustTier.LOCALLY_DERIVED),
+])
+def test_punctuated_hints_now_match(origin, tier):
+    assert classify_source("x", origin=origin)[0] == tier
+
+
+@pytest.mark.parametrize("origin", ["stored in config", "computed in the server", "within param block"])
+def test_bare_in_is_not_a_wire_hint(origin):
+    # "[in]" is matched on the bracketed raw text, so an English "in" is not a wire signal.
+    assert classify_source("x", origin=origin)[0] != TrustTier.WIRE_UNTRUSTED
+
+
+def test_bare_in_phrases_classify_as_before():
+    assert classify_source("x", origin="stored in config")[0] == TrustTier.LOCALLY_DERIVED
+    assert classify_source("x", origin="within param block")[0] == TrustTier.UNKNOWN
+
+
+def test_registry_read_from_hkcu_is_wire_not_local():
+    # HKCU is user-writable: the wire hint is tested before the local registry-read hint.
+    assert classify_source("x", origin="registry-read from HKCU")[0] == TrustTier.WIRE_UNTRUSTED
+    assert classify_source("x", origin="registry read of HKEY_CURRENT_USER")[0] == TrustTier.WIRE_UNTRUSTED
+
+
+# --- C type qualifiers in kind do not mark a constant -----------------------------------------
+
+
+@pytest.mark.parametrize("kind", ["const wchar_t*", "wchar_t const *", "unsigned short const *",
+                                  "const char &", "volatile const int"])
+def test_c_const_qualifier_does_not_override_wire_origin(kind):
+    tier, _ = classify_source("p", kind=kind, origin="wire-recv [in] parameter")
+    assert tier == TrustTier.WIRE_UNTRUSTED
+
+
+def test_c_const_qualifier_alone_is_not_constant():
+    assert classify_source("p", kind="wchar_t const *")[0] == TrustTier.UNKNOWN
+
+
+def test_constant_kind_word_does_not_override_wire_origin():
+    assert classify_source("p", kind="const", origin="[in] parameter")[0] == TrustTier.WIRE_UNTRUSTED
+    assert classify_source("p", kind="literal", origin="unauthenticated remote")[0] == TrustTier.WIRE_UNTRUSTED
+
+
+def test_constant_pins_are_kept():
+    assert classify_source("x", kind="const")[0] == TrustTier.CONSTANT
+    assert classify_source("x", origin="const")[0] == TrustTier.CONSTANT
+    assert classify_source("x", origin="imm operand")[0] == TrustTier.CONSTANT
+    assert classify_source("x", kind="in", origin="immediate literal")[0] == TrustTier.CONSTANT
+    assert classify_source("x", kind="const", origin="authenticated caller")[0] == TrustTier.CONSTANT
+
+
+# --- Windows local trust-boundary sources and MIDL format characters -------------------------
+
+
+@pytest.mark.parametrize("origin", [
+    "IOCTL SystemBuffer from user mode", "Irp->AssociatedIrp.SystemBuffer", "Type3InputBuffer",
+    "Irp->UserBuffer", "IRP input", "PreviousMode user buffer", "ALPC port message", "LPC message",
+    "named pipe read", "NamedPipe message", "WM_COPYDATA payload", "HKCU value",
+    "user-writable file", "shared section view",
+])
+def test_windows_boundary_sources_are_wire(origin):
+    assert classify_source("x", origin=origin)[0] == TrustTier.WIRE_UNTRUSTED
+
+
+@pytest.mark.parametrize("origin", ["shirpa field", "alpcx value"])
+def test_short_windows_hints_match_whole_tokens_only(origin):
+    assert classify_source("x", origin=origin)[0] == TrustTier.UNKNOWN
+
+
+@pytest.mark.parametrize("kind", [
+    "FC_C_WSTRING", "FC_C_CSTRING", "FC_WSTRING", "FC_CSTRING", "FC_CARRAY", "FC_CVARRAY",
+    "FC_BOGUS_ARRAY", "FC_STRUCT", "FC_PSTRUCT", "FC_CSTRUCT", "FC_CPSTRUCT", "FC_CVSTRUCT",
+    "FC_BOGUS_STRUCT", "FC_UP", "FC_RP", "FC_FP", "FC_OP", "FC_USER_MARSHAL", "fc_c_wstring",
+])
+def test_midl_format_characters_are_wire(kind):
+    tier, reasons = classify_source("x", kind=kind)
+    assert tier == TrustTier.WIRE_UNTRUSTED
+    assert "wire" in reasons[0]
+
+
+@pytest.mark.parametrize("kind", ["FC_BIND_CONTEXT", "FC_BIND_PRIMITIVE", "handle_t", "up", "op", "struct"])
+def test_handles_and_bare_short_words_are_not_wire(kind):
+    assert classify_source("x", kind=kind)[0] != TrustTier.WIRE_UNTRUSTED
+
+
+def test_uppercase_wire_kind_tokens_match():
+    assert classify_source("x", kind="LPWSTR")[0] == TrustTier.WIRE_UNTRUSTED
+    assert classify_source("x", kind="CONFORMANT_STRING")[0] == TrustTier.WIRE_UNTRUSTED
+
+
+def test_in_attribute_in_the_name_is_a_weak_wire_signal():
+    tier, reasons = classify_source("[in] buffer")
+    assert tier == TrustTier.WIRE_UNTRUSTED and "name" in reasons[0]

@@ -225,3 +225,58 @@ def test_unreadable_metadata_is_not_reported_as_absent():
     text = binaryninja.MESSAGES[-1][1]
     assert "unreadable" in text and "stores no component data" not in text
     assert any(level == "warn" and "unreadable" in t for level, t, _log in binaryninja.LOG)
+
+
+# --- export from view metadata, partial report on work-budget exhaustion ---------------------
+
+
+def test_export_metadata_json_writes_file(tmp_path):
+    bv = binaryninja.BinaryView()
+    bv.store_metadata(plugin.adapter.METADATA_KEY, COMPONENT)
+    out = tmp_path / "meta-report.json"
+    binaryninja.queue_response("save", str(out))
+    assert plugin.cmd_export_metadata_json(bv) == str(out)
+    written = json.loads(out.read_text(encoding="utf-8"))
+    assert written["exposed_handlers"] == ["EfsRpcOpenFileRaw"]
+    assert len(binaryninja.TASKS) == 1 and binaryninja.TASKS[0].can_cancel
+
+
+def test_export_metadata_json_cancel_destination_runs_no_task():
+    bv = binaryninja.BinaryView()
+    bv.store_metadata(plugin.adapter.METADATA_KEY, COMPONENT)
+    assert plugin.cmd_export_metadata_json(bv) is None
+    assert binaryninja.TASKS == []
+
+
+def test_export_metadata_json_without_metadata_writes_nothing(tmp_path):
+    binaryninja.UI_ENABLED = True
+    out = tmp_path / "none.json"
+    binaryninja.queue_response("save", str(out))
+    assert plugin.cmd_export_metadata_json(binaryninja.BinaryView()) is None
+    assert not out.exists()
+    assert "stores no component data" in binaryninja.MESSAGES[-1][1]
+
+
+def test_export_metadata_json_unreadable_metadata_writes_nothing(tmp_path):
+    binaryninja.UI_ENABLED = True
+    bv = binaryninja.BinaryView()
+    bv.store_metadata(plugin.adapter.METADATA_KEY, "{not json")
+    out = tmp_path / "bad.json"
+    binaryninja.queue_response("save", str(out))
+    assert plugin.cmd_export_metadata_json(bv) is None
+    assert not out.exists()
+    assert "unreadable" in binaryninja.MESSAGES[-1][1]
+
+
+def test_work_budget_gives_a_partial_report_in_the_commands(tmp_path, monkeypatch):
+    monkeypatch.setattr(plugin, "analyze_component",
+                        functools.partial(_core_analyze, limits=Limits(max_work=5)))
+    binaryninja.UI_ENABLED = True
+    binaryninja.queue_response("open", _write(tmp_path, MANY))
+    out = tmp_path / "partial.json"
+    binaryninja.queue_response("save", str(out))
+    assert plugin.cmd_export_json(binaryninja.BinaryView()) == str(out)
+    written = json.loads(out.read_text(encoding="utf-8"))
+    assert written["truncated"] and written["handlers_analyzed"] < 5 and written["handlers_seen"] == 5
+    assert any(level == "warn" and "work budget" in text for level, text, _log in binaryninja.LOG)
+    assert "at least 5 handler(s) present" in binaryninja.MESSAGES[-1][1]

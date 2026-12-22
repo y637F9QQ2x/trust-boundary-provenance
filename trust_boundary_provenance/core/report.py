@@ -12,7 +12,7 @@ from __future__ import annotations
 from types import MappingProxyType
 from typing import Any, Dict, List
 
-from .model import DEFAULT_LIMITS, BoundaryRead, Exposure, HandlerRow, Limits, Report, SourceInfo
+from .model import DEFAULT_LIMITS, BoundaryRead, Exposure, HandlerRow, Limits, Report, SourceInfo, TrustTier
 from .reach import analyze_component
 
 __all__ = ["build_provenance_map", "markdown_report", "plaintext_report", "report_to_dict"]
@@ -27,18 +27,25 @@ _EXPOSURE_LABEL = MappingProxyType({
 })
 
 
-def _source_to_dict(source: SourceInfo) -> Dict[str, Any]:
+def _is_boundary_tier(tier: TrustTier, treat_unknown_as_untrusted: bool) -> bool:
+    """Whether ``tier`` is a boundary tier under the analysis option the report used."""
+    if tier is TrustTier.UNKNOWN:
+        return treat_unknown_as_untrusted
+    return tier in (TrustTier.WIRE_UNTRUSTED, TrustTier.AUTHENTICATED_CALLER)
+
+
+def _source_to_dict(source: SourceInfo, treat_unknown_as_untrusted: bool = True) -> Dict[str, Any]:
     return {
         "name": source.name,
         "kind": source.kind,
         "origin": source.origin,
         "tier": source.tier.value,
-        "is_boundary": source.is_boundary,
+        "is_boundary": _is_boundary_tier(source.tier, treat_unknown_as_untrusted),
         "reasons": list(source.reasons),
     }
 
 
-def _edge_to_dict(edge: BoundaryRead) -> Dict[str, Any]:
+def _edge_to_dict(edge: BoundaryRead, treat_unknown_as_untrusted: bool = True) -> Dict[str, Any]:
     return {
         "source": edge.source,
         "tier": edge.tier.value,
@@ -46,11 +53,12 @@ def _edge_to_dict(edge: BoundaryRead) -> Dict[str, Any]:
         "op_kind": edge.op_kind.value,
         "revalidated": edge.revalidated,
         "revalidation": edge.revalidation,
-        "is_boundary_read": edge.is_boundary_read,
+        "is_boundary_read": _is_boundary_tier(edge.tier, treat_unknown_as_untrusted) and not edge.revalidated,
     }
 
 
-def _row_to_dict(row: HandlerRow) -> Dict[str, Any]:
+def _row_to_dict(row: HandlerRow, treat_unknown_as_untrusted: bool = True) -> Dict[str, Any]:
+    unknown = treat_unknown_as_untrusted
     return {
         "name": row.name,
         "address": row.address,
@@ -58,18 +66,23 @@ def _row_to_dict(row: HandlerRow) -> Dict[str, Any]:
         "score": row.score,
         "is_exposed": row.is_exposed,
         "worst_tier": row.worst_tier.value,
-        "sources": [_source_to_dict(source) for source in row.sources],
-        "boundary_reads": [_edge_to_dict(edge) for edge in row.boundary_reads],
-        "revalidated_reads": [_edge_to_dict(edge) for edge in row.revalidated_reads],
-        "trusted_reads": [_edge_to_dict(edge) for edge in row.trusted_reads],
+        "sources": [_source_to_dict(source, unknown) for source in row.sources],
+        "boundary_reads": [_edge_to_dict(edge, unknown) for edge in row.boundary_reads],
+        "revalidated_reads": [_edge_to_dict(edge, unknown) for edge in row.revalidated_reads],
+        "trusted_reads": [_edge_to_dict(edge, unknown) for edge in row.trusted_reads],
         "unresolved_sources": list(row.unresolved_sources),
         "reasons": list(row.reasons),
     }
 
 
 def report_to_dict(report: Report) -> Dict[str, Any]:
-    """The full report as a JSON-serializable dict."""
-    rows = [_row_to_dict(row) for row in report.rows]
+    """The full report as a JSON-serializable dict.
+
+    The per-source ``is_boundary`` and per-edge ``is_boundary_read`` flags follow
+    the option the report was computed with (``treat_unknown_as_untrusted``),
+    so they agree with the bucket each edge is listed in.
+    """
+    rows = [_row_to_dict(row, report.treat_unknown_as_untrusted) for row in report.rows]
     exposure_counts: Dict[str, int] = {exposure.value: 0 for exposure in Exposure}
     tier_counts: Dict[str, int] = {}
     for row in report.rows:
@@ -108,8 +121,39 @@ def _escape(text: str) -> str:
     return text.replace("|", "\\|").replace("\n", " ").replace("\r", " ")
 
 
+def _settings_line(report: Report) -> str:
+    if report.treat_unknown_as_untrusted:
+        return "Sources of unestablished provenance (tier unknown) are treated as untrusted."
+    return "Sources of unestablished provenance (tier unknown) are not treated as untrusted."
+
+
+def _edge_text(edge: BoundaryRead) -> str:
+    text = f"{edge.source or '(empty name)'} ({edge.tier.value}) -> {edge.operation or '(unnamed)'} [{edge.op_kind.value}]"
+    if edge.revalidated:
+        text += f", revalidated by {edge.revalidation}" if edge.revalidation else ", revalidated"
+    return text
+
+
+def _detail_lines(row: HandlerRow) -> List[str]:
+    """One line per source, read, unresolved source and reason of a row (unescaped)."""
+    lines: List[str] = []
+    for source in row.sources:
+        reason = "; ".join(source.reasons)
+        lines.append(f"Source {source.name or '(empty name)'}: {source.tier.value}" + (f" ({reason})" if reason else ""))
+    lines.extend(f"Boundary read: {_edge_text(edge)}" for edge in row.boundary_reads)
+    lines.extend(f"Revalidated read: {_edge_text(edge)}" for edge in row.revalidated_reads)
+    lines.extend(f"Unresolved source: {name}" for name in row.unresolved_sources)
+    lines.extend(f"Reason: {reason}" for reason in row.reasons)
+    return lines
+
+
 def markdown_report(report: Report, title: str, *, include_unexposed: bool = False) -> str:
-    """A Markdown table of the handler rows, most exposed first."""
+    """A Markdown table of the handler rows, most exposed first, then a detail section per row.
+
+    The detail section lists, per handler, every source with its tier and
+    reason, each boundary read and revalidated read as ``source (tier) ->
+    operation [family]``, the unresolved sources and the row's reasons and notes.
+    """
     lines: List[str] = [f"# {_escape(title)}", ""]
     meta = _escape(report.component or report.binary or "(unnamed component)")
     if report.binary and report.component:
@@ -117,6 +161,7 @@ def markdown_report(report: Report, title: str, *, include_unexposed: bool = Fal
     lines.append(meta)
     lines.append("")
     lines.append(f"Analyzed {len(report.rows)} handler(s); {len(report.exposed)} with an unrevalidated boundary read.")
+    lines.append(_settings_line(report))
     if report.truncated:
         lines.append("")
         lines.append(f"Note: input truncated; at least {report.handlers_seen} handlers were present.")
@@ -136,28 +181,44 @@ def markdown_report(report: Report, title: str, *, include_unexposed: bool = Fal
             f"| {_escape(row.name or '-')} | {row.address or '-'} | {_EXPOSURE_LABEL[row.exposure]} "
             f"| {row.score} | {row.worst_tier.value} | {_escape(reads)} |"
         )
+    lines.append("")
+    lines.append("## Handler details")
+    for row in shown:
+        lines.append("")
+        heading = _escape(row.name or "(unnamed)")
+        if row.address:
+            heading += f" ({row.address})"
+        lines.append(f"### {heading}")
+        lines.append("")
+        lines.extend(f"- {_escape(line)}" for line in _detail_lines(row))
     return "\n".join(lines) + "\n"
 
 
 def plaintext_report(report: Report, title: str, *, include_unexposed: bool = False) -> str:
     """A plain-text rendering of the rows (shown beside the Markdown in the UI)."""
-    lines: List[str] = [title, ""]
+    lines: List[str] = [title, "", _settings_line(report), ""]
     shown = _ordered(report, include_unexposed)
     if not shown:
         lines.append("No handlers with an unrevalidated boundary read.")
     for row in shown:
         header = f"{row.name or '(unnamed)'} {row.address}".rstrip()
         lines.append(f"{header}: {_EXPOSURE_LABEL[row.exposure]} (score {row.score}, worst {row.worst_tier.value})")
-        for reason in row.reasons:
-            lines.append(f"    - {reason}")
+        for line in _detail_lines(row):
+            lines.append(f"    - {line}")
     for warning in report.warnings:
         lines.append(f"warning: {warning}")
     return "\n".join(lines) + "\n"
 
 
+def _rank_key(row: HandlerRow) -> tuple:
+    """Score first; within a score, more boundary reads, then a known tier before unknown, then the name."""
+    return (-row.score, -len(row.boundary_reads), row.worst_tier is TrustTier.UNKNOWN, row.name)
+
+
 def _ordered(report: Report, include_unexposed: bool) -> List[HandlerRow]:
+    """The rows shown in the human-readable reports (the JSON keeps the input order)."""
     rows = list(report.rows)
     if not include_unexposed:
         rows = [row for row in rows if row.exposure not in (Exposure.TRUSTED_ONLY, Exposure.NO_SOURCE)]
-    rows.sort(key=lambda row: (-row.score, row.name))
+    rows.sort(key=_rank_key)
     return rows

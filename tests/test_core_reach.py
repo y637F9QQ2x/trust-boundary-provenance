@@ -460,3 +460,160 @@ def test_progress_callback_is_called_per_handler_and_may_abort():
 
     with pytest.raises(Stop):
         analyze_component({"handlers": [_handler(name=str(i)) for i in range(3)]}, limits=SMALL, progress=stop)
+
+
+# --- reviewed improvements: Windows guard table, dangling reaches, missing handlers, budget ---
+
+
+@pytest.mark.parametrize("name", [
+    "SeAccessCheckWithHint", "AccessCheckByType", "AccessCheckByTypeResultList", "NtAccessCheckByType",
+    "SePrivilegeCheck", "SeSinglePrivilegeCheck", "ProbeForRead", "ProbeForWrite", "IsValidSid",
+    "RtlValidSid", "IsValidSecurityDescriptor", "RtlValidSecurityDescriptor", "PathCchCanonicalize",
+    "PathCchCanonicalizeEx", "StringCchLengthW", "StringCbLengthA", "RtlULongAdd", "RtlSizeTMult",
+    "ULongLongToULong", "SizeTAdd", "ntoskrnl!ProbeForRead",
+])
+def test_windows_guards_are_revalidations(name):
+    assert is_revalidation(name)
+
+
+@pytest.mark.parametrize("name", ["VerifyVersionInfoW", "ValidateRect", "ValidateRgn", "ClampCursor",
+                                  "skip_ProbeForRead", "no_RtlULongAdd"])
+def test_camel_case_names_are_not_split_into_guard_tokens(name):
+    # CamelCase is deliberately not split: "Verify" inside VerifyVersionInfoW is no guard.
+    assert not is_revalidation(name)
+
+
+def test_windows_guard_revalidates_an_edge():
+    row = analyze_handler(_handler(
+        sources=[{"name": "Buf", "origin": "IOCTL SystemBuffer from user mode"}],
+        reaches=[{"source": "Buf", "operation": "memcpy", "guards": ["ProbeForRead"]}],
+    ), limits=SMALL)
+    assert row.exposure is Exposure.REVALIDATED
+
+
+def test_dangling_reach_is_noted_and_warned():
+    report = analyze_component({"handlers": [_handler(
+        name="H",
+        sources=[{"name": "A", "origin": "constant"}],
+        reaches=[{"source": "a", "operation": "memcpy"}, {"source": "a", "operation": "memmove"},
+                 {"source": "Zed", "operation": "memcpy"}],
+    )]}, limits=SMALL)
+    row = report.rows[0]
+    notes = [reason for reason in row.reasons if reason.startswith("note:")]
+    assert len(notes) == 1
+    assert "'a' (did you mean 'A'?)" in notes[0] and "'Zed'" in notes[0] and "unknown" in notes[0]
+    assert notes[0].count("'a'") == 1  # each undeclared name listed once
+    assert any("name no declared source" in warning for warning in report.warnings)
+    # The note is pure signal: the tier is not rebound.
+    assert row.exposure is Exposure.UNVALIDATED_WIRE and row.worst_tier is TrustTier.UNKNOWN
+
+
+def test_dangling_reach_note_lists_empty_and_caps_names():
+    reaches = [{"operation": "memcpy"}] + [{"source": f"s{i}", "operation": "memcpy"} for i in range(11)]
+    limits = Limits(max_handlers=8, max_sources=8, max_reaches=16, max_name_len=128)
+    row = analyze_handler(_handler(sources=[], reaches=reaches), limits=limits)
+    (note,) = [reason for reason in row.reasons if "declared source" in reason]
+    assert "(empty name)" in note and "and 4 more" in note
+
+
+def test_ambiguous_case_match_is_not_suggested():
+    row = analyze_handler(_handler(
+        sources=[{"name": "Ab", "origin": "wire"}, {"name": "AB", "origin": "wire"}],
+        reaches=[{"source": "ab", "operation": "memcpy"}, {"source": "Ab", "operation": "memcpy"},
+                 {"source": "AB", "operation": "memcpy"}],
+    ), limits=SMALL)
+    (note,) = [reason for reason in row.reasons if "declared source" in reason]
+    assert "did you mean" not in note
+
+
+def test_declared_reaches_add_no_note():
+    row = analyze_handler(_handler(sources=[{"name": "A", "origin": "wire"}],
+                                   reaches=[{"source": "A", "operation": "memcpy"}]), limits=SMALL)
+    assert not any("declared source" in reason for reason in row.reasons)
+
+
+def test_missing_handlers_key_is_warned():
+    report = analyze_component({"name": "svc", "handler": []})
+    assert report.rows == ()
+    (warning,) = report.warnings
+    assert "no 'handlers' key" in warning and "'name'" in warning and "'handler'" in warning
+    assert "components" not in warning
+
+
+def test_components_array_is_named_in_the_warning():
+    report = analyze_component({"components": [{"handlers": []}]})
+    assert "'components' list is not supported" in report.warnings[0]
+
+
+def test_many_top_level_keys_are_capped_in_the_warning():
+    report = analyze_component({f"k{i}": i for i in range(20)})
+    assert report.warnings[0].count("'k") == 8 and ", ..." in report.warnings[0]
+
+
+def test_explicit_empty_handlers_is_not_warned():
+    assert analyze_component({"handlers": []}).warnings == ()
+
+
+def _budget_component(count=10):
+    return {"handlers": [_handler(name=f"H{i}", address="0x10",
+                                  sources=[{"name": "A", "origin": "wire"}],
+                                  reaches=[{"source": "A", "operation": "memcpy",
+                                            "guards": ["g1", "g2", "g3"]}]) for i in range(count)]}
+
+
+def test_budget_exhaustion_raises_by_default():
+    limits = Limits(max_handlers=64, max_sources=8, max_reaches=8, max_name_len=128, max_work=20)
+    with pytest.raises(LimitError):
+        analyze_component(_budget_component(), limits=limits)
+
+
+def test_budget_exhaustion_returns_a_partial_report_when_asked():
+    limits = Limits(max_handlers=64, max_sources=8, max_reaches=8, max_name_len=128, max_work=20)
+    calls = []
+    report = analyze_component(_budget_component(), limits=limits, partial_on_budget=True,
+                               progress=lambda done, total: calls.append((done, total)))
+    # Each handler costs 1 source + 1 edge + 3 guards = 5 units: 4 fit in 20, the 5th is dropped.
+    assert len(report.rows) == 4
+    assert report.truncated and report.handlers_seen == 10
+    assert any("work budget of 20 units reached: at least 10 handlers present, first 4 analyzed" in w
+               for w in report.warnings)
+    assert calls[-1] == (4, 10)
+
+
+def test_partial_budget_still_raises_on_per_list_caps():
+    limits = Limits(max_handlers=64, max_sources=1, max_reaches=8, max_name_len=128)
+    with pytest.raises(LimitError):
+        analyze_component({"handlers": [_handler(sources=[{"name": "a"}, {"name": "b"}])]}, limits=limits,
+                          partial_on_budget=True)
+
+
+def test_dropped_handler_leaves_no_note_behind():
+    # The handler that exhausts the budget has a bad address; its note must not leak.
+    limits = Limits(max_handlers=64, max_sources=8, max_reaches=8, max_name_len=128, max_work=7)
+    component = _budget_component(1)
+    component["handlers"].append(_handler(name="Bad", address="-5", sources=[{"name": "A", "origin": "wire"}],
+                                          reaches=[{"source": "A", "operation": "memcpy",
+                                                    "guards": ["g1", "g2", "g3"]}]))
+    report = analyze_component(component, limits=limits, partial_on_budget=True)
+    assert len(report.rows) == 1
+    assert not any("Bad" in warning for warning in report.warnings)
+
+
+def test_trusted_only_reason_names_unknown_sources_when_option_off():
+    row = analyze_handler(_handler(sources=[{"name": "Mystery"}],
+                                   reaches=[{"source": "Mystery", "operation": "memcpy"}]),
+                          limits=SMALL, treat_unknown_as_untrusted=False)
+    assert row.exposure is Exposure.TRUSTED_ONLY
+    assert "unestablished-provenance" in row.reasons[0] and "not treated as untrusted" in row.reasons[0]
+
+
+def test_trusted_only_reason_unchanged_for_known_tiers():
+    for option in (True, False):
+        row = analyze_handler(_handler(sources=[{"name": "K", "origin": "constant"}]), limits=SMALL,
+                              treat_unknown_as_untrusted=option)
+        assert row.reasons[0] == "only locally-derived or constant sources"
+
+
+def test_report_records_the_unknown_option():
+    assert analyze_component({"handlers": []}).treat_unknown_as_untrusted is True
+    assert analyze_component({"handlers": []}, treat_unknown_as_untrusted=False).treat_unknown_as_untrusted is False

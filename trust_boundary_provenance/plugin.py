@@ -4,7 +4,8 @@
 Ninja loads the plugin. Every command loads the exported component data (from a
 file or from view metadata), runs the pure core, and shows or writes the
 provenance map. The core bounds the total analysis work by ``Limits.max_work``
-(it raises rather than exceed that budget, and the source JSON is capped at
+(the commands ask it for a partial report that stops at a handler boundary and
+says so, rather than exceed that budget; the source JSON is capped at
 ``bn_adapter.MAX_FILE_BYTES``). That cap limits how much work is done, not where
 it runs: prompts run in the command callback, while reading, decoding, analysis
 and rendering run in a cancellable ``BackgroundTaskThread``.
@@ -169,7 +170,7 @@ def _run_task(work: Callable[[Progress], Any]) -> Any:
 
 def _analyze(component: Any, options: Options, progress: Optional[Progress]) -> Report:
     report = analyze_component(component, treat_unknown_as_untrusted=options.treat_unknown_as_untrusted,
-                               progress=progress)
+                               progress=progress, partial_on_budget=True)
     for warning in report.warnings:
         adapter.log("warn", warning)
     return report
@@ -213,24 +214,51 @@ def cmd_analyze_file(bv: Any) -> Optional[dict]:
     return _run_task(analyze_file)
 
 
+def _metadata_component(bv: Any) -> Optional[Any]:
+    """The component stored in the view's metadata, or None after telling the user why not."""
+    component, problem = adapter.read_component_metadata(bv)
+    if problem is not None:
+        adapter.show_message(TITLE, f"The component data under {adapter.METADATA_KEY} is present but "
+                                    f"unreadable: {problem}", warning=True)
+        return None
+    if component is None:
+        adapter.show_message(TITLE, f"This view stores no component data under {adapter.METADATA_KEY}.",
+                             warning=True)
+        adapter.log("warn", f"no component data under {adapter.METADATA_KEY}")
+        return None
+    return component
+
+
 def cmd_analyze_metadata(bv: Any) -> Optional[dict]:
     """Report the provenance map for the component data stored in this view's metadata."""
     options = Options.from_settings()
 
     def analyze_metadata(progress: Progress) -> Optional[dict]:
-        component, problem = adapter.read_component_metadata(bv)
-        if problem is not None:
-            adapter.show_message(TITLE, f"The component data under {adapter.METADATA_KEY} is present but "
-                                        f"unreadable: {problem}", warning=True)
-            return None
+        component = _metadata_component(bv)
         if component is None:
-            adapter.show_message(TITLE, f"This view stores no component data under {adapter.METADATA_KEY}.",
-                                 warning=True)
-            adapter.log("warn", f"no component data under {adapter.METADATA_KEY}")
             return None
         return _report(bv, component, options, progress)
 
     return _run_task(analyze_metadata)
+
+
+def _ask_destination() -> Optional[Any]:
+    return binaryninja.get_save_filename_input("Write the provenance map to", "*.json", "provenance-map.json")
+
+
+def _write_map(component: Any, destination: Any, options: Options, progress: Progress) -> str:
+    report = _analyze(component, options, progress)
+    text = json.dumps(report_to_dict(report), indent=2, ensure_ascii=False) + "\n"
+    out = _decode_path(destination)
+    adapter.write_json(out, text)
+    adapter.log("info", f"wrote the provenance map ({len(report.exposed)} exposed handlers) to {out}")
+    message = f"Wrote the provenance map ({len(report.exposed)} exposed handlers) to {out}."
+    if report.truncated:
+        note = f"Input truncated: {_truncation_note(report)}."
+        adapter.log("warn", note)
+        message += f" {note}"
+    adapter.show_message(TITLE, message)
+    return out
 
 
 def cmd_export_json(bv: Any) -> Optional[str]:
@@ -238,28 +266,32 @@ def cmd_export_json(bv: Any) -> Optional[str]:
     source = binaryninja.get_open_filename_input("Exported component analysis (JSON)", "*.json")
     if not source:
         return None
-    destination = binaryninja.get_save_filename_input("Write the provenance map to", "*.json",
-                                                      "provenance-map.json")
+    destination = _ask_destination()
     if not destination:
         return None
     options = Options.from_settings()
 
     def export_json(progress: Progress) -> str:
         component = adapter.load_component_file(_decode_path(source))
-        report = _analyze(component, options, progress)
-        text = json.dumps(report_to_dict(report), indent=2, ensure_ascii=False) + "\n"
-        out = _decode_path(destination)
-        adapter.write_json(out, text)
-        adapter.log("info", f"wrote the provenance map ({len(report.exposed)} exposed handlers) to {out}")
-        message = f"Wrote the provenance map ({len(report.exposed)} exposed handlers) to {out}."
-        if report.truncated:
-            note = f"Input truncated: {_truncation_note(report)}."
-            adapter.log("warn", note)
-            message += f" {note}"
-        adapter.show_message(TITLE, message)
-        return out
+        return _write_map(component, destination, options, progress)
 
     return _run_task(export_json)
+
+
+def cmd_export_metadata_json(bv: Any) -> Optional[str]:
+    """Write the full provenance map as JSON for the component data stored in this view's metadata."""
+    destination = _ask_destination()
+    if not destination:
+        return None
+    options = Options.from_settings()
+
+    def export_metadata_json(progress: Progress) -> Optional[str]:
+        component = _metadata_component(bv)
+        if component is None:
+            return None
+        return _write_map(component, destination, options, progress)
+
+    return _run_task(export_metadata_json)
 
 
 def _decode_path(value: Any) -> str:
@@ -280,6 +312,9 @@ COMMANDS: Tuple[Tuple[str, str, str, Callable[..., Any], Callable[..., bool]], .
     ("view", MENU + "Export Provenance Map...",
      "Write the full trust-boundary provenance map for an exported component as JSON", cmd_export_json,
      _valid_view),
+    ("view", MENU + "Export Provenance Map from View Metadata...",
+     "Write the full trust-boundary provenance map for component data stored in this view's metadata as JSON",
+     cmd_export_metadata_json, _valid_view),
 )
 
 

@@ -99,7 +99,32 @@ REVALIDATION_OPS = frozenset({
     "validate", "verify", "sanitize", "canonicalize", "getfullpathname", "pathcanonicalize",
     "rtldospathnametontpathname", "boundscheck", "checkbounds", "clamp", "isvalid",
     "validateinput", "checklength", "rangecheck",
-})
+    # Windows kernel and user-mode access checks and privilege checks.
+    "seaccesscheckwithhint", "seaccesscheckfromstate", "accesscheckbytype",
+    "accesscheckbytyperesultlist", "accesscheckbytypeandauditalarm",
+    "accesscheckbytyperesultlistandauditalarm", "accesscheckbytyperesultlistandauditalarmbyhandle",
+    "ntaccesscheckbytype", "ntaccesscheckbytyperesultlist", "ntaccesscheckandauditalarm",
+    "seprivilegecheck", "sesingleprivilegecheck", "ntprivilegecheck",
+    # Buffer probes and security object validation.
+    "probeforread", "probeforwrite", "isvalidsid", "rtlvalidsid", "isvalidsecuritydescriptor",
+    "rtlvalidsecuritydescriptor", "rtlvalidrelativesecuritydescriptor",
+    # Path canonicalization and bounded string length (strsafe).
+    "pathcchcanonicalize", "stringcchlength", "stringcblength",
+}) | frozenset(
+    # intsafe / ntintsafe overflow-checked arithmetic and conversions
+    # (RtlULongAdd, RtlSizeTMult, ULongLongToULong, ...).
+    prefix + name
+    for prefix in ("", "rtl")
+    for name in itertools.chain(
+        (kind + op for kind in ("ulong", "ulonglong", "ulongptr", "sizet", "int", "uint", "long", "longlong",
+                                "dword", "dwordptr", "ushort", "intptr", "uintptr")
+         for op in ("add", "sub", "mult")),
+        (src + "to" + dst for src in ("ulong", "ulonglong", "ulongptr", "sizet", "int", "uint", "long",
+                                      "longlong", "dword", "dwordptr", "ushort", "intptr", "uintptr")
+         for dst in ("ulong", "ulonglong", "ulongptr", "sizet", "int", "uint", "long", "longlong",
+                     "dword", "dwordptr", "ushort", "intptr", "uintptr") if src != dst),
+    )
+)
 
 #: Separator pattern used to split an operation name into tokens.
 _OP_SEP = re.compile(r"[^a-z0-9]+")
@@ -132,15 +157,23 @@ class _WorkBudget:
     created per call, so the core keeps no module-level mutable state.
     """
 
-    __slots__ = ("_remaining", "_total")
+    __slots__ = ("_remaining", "_total", "exhausted")
 
     def __init__(self, total: int) -> None:
         self._remaining = total
         self._total = total
+        #: Set once the budget is exceeded, so a caller can tell this
+        #: LimitError apart from a per-list cap refusal.
+        self.exhausted = False
+
+    @property
+    def total(self) -> int:
+        return self._total
 
     def spend(self, units: int, where: str) -> None:
         self._remaining -= units
         if self._remaining < 0:
+            self.exhausted = True
             raise LimitError(
                 f"analysis exceeded the work budget of {self._total} units "
                 "(too many sources, forward-reach edges or guards in total)",
@@ -386,6 +419,43 @@ def _source_tiers(sources: Tuple[SourceInfo, ...]) -> Tuple[Mapping[str, TrustTi
     return tiers, ambiguous
 
 
+#: Undeclared source names listed in one handler's note before "and N more".
+_DANGLING_SHOWN = 8
+
+
+def _dangling_note(edges: Tuple[BoundaryRead, ...], tiers: Mapping[str, TrustTier], where: str,
+                   name: str) -> str:
+    """A note naming forward-reach sources that no declared source matches, or ``""``.
+
+    Such an edge is tiered ``unknown`` (a typo or a case mismatch would
+    otherwise silently become an unestablished-provenance read while the real
+    source shows as unresolved). A declared name that matches case-insensitively
+    and uniquely is suggested; it is never substituted.
+    """
+    missing: List[str] = []
+    seen = set()
+    for edge in edges:
+        if edge.source not in tiers and edge.source not in seen:
+            seen.add(edge.source)
+            missing.append(edge.source)
+    if not missing:
+        return ""
+    by_fold: dict = {}
+    for declared in tiers:
+        by_fold.setdefault(declared.casefold(), []).append(declared)
+    shown = []
+    for source in missing[:_DANGLING_SHOWN]:
+        label = repr(source) if source else "(empty name)"
+        candidates = by_fold.get(source.casefold(), [])
+        if len(candidates) == 1:
+            label += f" (did you mean {candidates[0]!r}?)"
+        shown.append(label)
+    more = len(missing) - len(shown)
+    listed = ", ".join(shown) + (f" and {more} more" if more > 0 else "")
+    return (f"{where} ({name or 'unnamed'}): forward-reach source(s) {listed} name no declared source, "
+            "so those reads are tiered unknown")
+
+
 def _analyze_handler(entry: Mapping[str, Any], index: int, limits: Limits,
                      treat_unknown_as_untrusted: bool, budget: "_WorkBudget",
                      warnings: Optional[List[str]] = None) -> HandlerRow:
@@ -399,8 +469,6 @@ def _analyze_handler(entry: Mapping[str, Any], index: int, limits: Limits,
         # A present but unusable address is surfaced, never silently blanked.
         notes.append(f"{where} ({name or 'unnamed'}): the address value ({type(raw_addr).__name__}) is not a "
                      "non-negative integer or 0x hex string, so no address is shown")
-        if warnings is not None:
-            warnings.extend(notes)
 
     sources = _classify_sources(_sequence(entry.get("sources"), f"{where} sources"), limits, where, budget)
     tiers, ambiguous_tiers = _source_tiers(sources)
@@ -408,6 +476,10 @@ def _analyze_handler(entry: Mapping[str, Any], index: int, limits: Limits,
     edges = _reach_edges(_sequence(entry.get("reaches") or entry.get("forward_reach")
                                    or entry.get("consumers"), f"{where} reaches"),
                          tiers, limits, where, budget)
+
+    dangling = _dangling_note(edges, tiers, where, name)
+    if dangling:
+        notes.append(dangling)
 
     def is_boundary_tier(tier: TrustTier) -> bool:
         if tier is TrustTier.UNKNOWN:
@@ -460,7 +532,11 @@ def _analyze_handler(entry: Mapping[str, Any], index: int, limits: Limits,
         worst_tier = min((edge.tier for edge in revalidated), key=tier_rank)
     elif sources:
         exposure = Exposure.TRUSTED_ONLY
-        reasons.append("only locally-derived or constant sources")
+        if not treat_unknown_as_untrusted and any(source.tier is TrustTier.UNKNOWN for source in sources):
+            reasons.append("only locally-derived, constant or unestablished-provenance sources "
+                           "(unknown not treated as untrusted)")
+        else:
+            reasons.append("only locally-derived or constant sources")
         worst_tier = min((source.tier for source in sources), key=tier_rank)
     else:
         exposure = Exposure.NO_SOURCE
@@ -471,6 +547,10 @@ def _analyze_handler(entry: Mapping[str, Any], index: int, limits: Limits,
         reasons.append("note: two or more sources share a name with different trust tiers; "
                        "each forward-reach to that name was resolved to the least-trusted of them")
     reasons.extend(f"note: {note}" for note in notes)
+    if warnings is not None:
+        # Added only once the handler is fully analyzed, so a handler dropped
+        # mid-analysis (work budget reached) leaves no note behind.
+        warnings.extend(notes)
 
     return HandlerRow(
         name=name,
@@ -494,9 +574,26 @@ def analyze_handler(handler: Any, *, limits: Limits = DEFAULT_LIMITS,
     return _analyze_handler(item, 0, limits, treat_unknown_as_untrusted, _WorkBudget(limits.max_work))
 
 
+#: Top-level keys of a component listed in the "no handlers key" warning.
+_KEYS_SHOWN = 8
+
+
+def _missing_handlers_warning(data: Mapping[str, Any]) -> str:
+    keys = [fold_text(key, 64) or "?" for key in itertools.islice(data.keys(), _KEYS_SHOWN + 1)]
+    found = ", ".join(repr(key) for key in keys[:_KEYS_SHOWN]) or "none"
+    if len(keys) > _KEYS_SHOWN:
+        found += ", ..."
+    hint = ""
+    if "components" in data:
+        hint = "; a file with a 'components' list is not supported, export one component per file"
+    return (f"the component has no 'handlers' key (top-level keys: {found}), so no handler was analyzed; "
+            f"expected an object such as {{\"handlers\": [...]}}{hint}")
+
+
 def analyze_component(component: Any, *, limits: Limits = DEFAULT_LIMITS,
                       treat_unknown_as_untrusted: bool = True,
-                      progress: Optional[Callable[[int, int], None]] = None) -> Report:
+                      progress: Optional[Callable[[int, int], None]] = None,
+                      partial_on_budget: bool = False) -> Report:
     """Analyze one component and return its provenance :class:`.model.Report`.
 
     ``component`` is the structured Binary Ninja analysis data: a mapping with an
@@ -511,6 +608,13 @@ def analyze_component(component: Any, *, limits: Limits = DEFAULT_LIMITS,
     handler is analyzed and once at the end. A caller running the analysis in a
     cancellable background task may raise its own exception from it to abort;
     that exception propagates unchanged.
+
+    The aggregate work budget (``limits.max_work``) raises
+    :class:`.errors.LimitError` by default. With ``partial_on_budget=True`` the
+    analysis instead stops at the handler that exhausted the budget, drops that
+    half-analyzed handler, and returns the handlers analyzed before it with
+    ``truncated`` set and an "at least N handlers" warning. The per-list caps
+    (sources, reaches, guards, name length) still raise in either mode.
     """
     data = _require_mapping(component, "component")
     name = bounded_text(data.get("name") or data.get("component"), limits.max_name_len, "component")
@@ -518,6 +622,8 @@ def analyze_component(component: Any, *, limits: Limits = DEFAULT_LIMITS,
 
     raw_handlers = _sequence(data.get("handlers"), "handlers")
     warnings: List[str] = []
+    if "handlers" not in data:
+        warnings.append(_missing_handlers_warning(data))
     truncated = False
     total = len(raw_handlers)
     processed = raw_handlers
@@ -529,14 +635,25 @@ def analyze_component(component: Any, *, limits: Limits = DEFAULT_LIMITS,
     budget = _WorkBudget(limits.max_work)
     rows: List[HandlerRow] = []
     count = len(processed)
+    done = count
     for index, entry in enumerate(processed):
         if progress is not None:
             progress(index, count)
         item = _require_mapping(entry, f"handlers[{index}]")
-        rows.append(_analyze_handler(item, index, limits, treat_unknown_as_untrusted, budget, warnings))
+        try:
+            rows.append(_analyze_handler(item, index, limits, treat_unknown_as_untrusted, budget, warnings))
+        except LimitError:
+            if not (partial_on_budget and budget.exhausted):
+                raise
+            truncated = True
+            warnings.append(f"work budget of {budget.total} units reached: at least {total} handlers present, "
+                            f"first {len(rows)} analyzed")
+            done = len(rows)
+            break
 
     if progress is not None:
-        progress(count, count)
+        progress(done, count)
 
     return Report(component=name, binary=binary, rows=tuple(rows), warnings=tuple(warnings),
-                  truncated=truncated, handlers_seen=total)
+                  truncated=truncated, handlers_seen=total,
+                  treat_unknown_as_untrusted=treat_unknown_as_untrusted)

@@ -64,10 +64,16 @@ CONSTANT_HINTS: Tuple[str, ...] = (
 )
 
 #: Origin / kind substrings that mark a value as arriving from the wire / an [in] parameter.
+#: The Windows entries cover local trust-boundary inputs: IOCTL / IRP buffers from
+#: user mode, ALPC / LPC port messages, named pipes, ``WM_COPYDATA``, user-writable
+#: (HKCU) registry data and shared sections.
 WIRE_HINTS: Tuple[str, ...] = (
     "wire", "untrusted", "anonymous", "remote", "request", "recv", "received", "unmarshal",
     "deserial", "network", "inbound", "client-supplied", "client_supplied", "attacker",
     "in-param", "in_param", "[in]", "unauth",
+    "ioctl", "irp", "systembuffer", "type3inputbuffer", "userbuffer", "user mode", "usermode",
+    "previousmode", "alpc", "lpc", "named pipe", "namedpipe", "copydata", "hkcu",
+    "hkey current user", "user writable", "shared section",
 )
 
 #: Origin / kind substrings that mark a value as established after authentication.
@@ -90,11 +96,43 @@ _WIRE_KIND_TOKENS = frozenset({
     "blob", "buffer", "stream", "payload",
 })
 
+#: MIDL NDR format characters (``FC_*``) that carry [in] data off the wire. They
+#: count only with the ``FC_`` prefix, because several (``up``, ``op``,
+#: ``struct``) are ordinary words on their own. Binding and context handles
+#: (``FC_BIND_CONTEXT``, ``FC_BIND_PRIMITIVE``, ``handle_t``) are deliberately
+#: absent: they are server-side handles, not attacker-shaped data.
+_FC_WIRE_KIND_TOKENS = frozenset({
+    "c_wstring", "c_cstring", "c_bstring", "c_sstring", "wstring", "cstring", "bstring", "sstring",
+    "carray", "cvarray", "smfarray", "lgfarray", "smvarray", "lgvarray", "bogus_array",
+    "struct", "pstruct", "cstruct", "cpstruct", "cvstruct", "bogus_struct", "hard_struct",
+    "forced_bogus_struct", "up", "rp", "fp", "op", "user_marshal",
+})
+
 _IDENT = re.compile(r"[^a-z0-9]+")
 
 #: Short hints that only count as a whole token: as plain substrings they occur
-#: inside unrelated words ("imm" in "trimmed", "const" in "constructed").
-_WHOLE_TOKEN_HINTS = frozenset({"const", "imm"})
+#: inside unrelated words ("imm" in "trimmed", "const" in "constructed", "lpc"
+#: in "alpc").
+_WHOLE_TOKEN_HINTS = frozenset({"const", "imm", "irp", "ioctl", "alpc", "lpc"})
+
+#: Hints matched on the raw lowercased text instead of the folded tokens: the
+#: brackets are the signal, and a bare folded "in" would match every English "in".
+_RAW_HINTS = frozenset({"[in]"})
+
+#: ``[in]`` and ``[in, out]`` attribute spellings in the raw descriptor text.
+_IN_ATTRIBUTE = re.compile(r"\[\s*in\s*(?:\]|,)")
+
+#: C type qualifiers that say nothing about provenance (``wchar_t const *``).
+_C_QUALIFIERS = frozenset({"const", "volatile", "restrict", "__restrict", "__ptr64", "__ptr32", "__unaligned"})
+
+#: Base type words that mark a ``kind`` as a C type rather than a provenance word.
+_C_TYPE_WORDS = frozenset({
+    "char", "wchar_t", "wchar", "short", "int", "long", "void", "unsigned", "signed", "float", "double",
+    "bool", "byte", "struct", "class", "enum", "union", "size_t", "int8_t", "int16_t", "int32_t",
+    "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "__int64", "__int32", "__int16", "__int8",
+})
+
+_C_WORD = re.compile(r"[a-z_][a-z0-9_]*")
 
 #: A negated authentication ("unauthenticated", "non-authenticated", "not
 #: authenticated", "pre-auth") marks a wire value. It is tested before the
@@ -120,20 +158,55 @@ def normalize_tier(raw: object) -> TrustTier:
     return _TIER_ALIASES.get(text, TrustTier.UNKNOWN)
 
 
+def _fold_hint(hint: str) -> str:
+    """A hint folded the way :func:`_tokens` folds a descriptor (``hard-coded`` -> ``hard coded``)."""
+    return _IDENT.sub(" ", hint.lower()).strip()
+
+
 def _hint_in(haystack: str, hint: str) -> bool:
-    if hint in _WHOLE_TOKEN_HINTS:
-        return f" {hint} " in haystack
-    return hint in haystack
+    if hint in _RAW_HINTS:
+        return False  # matched on the raw text by _has_in_attribute
+    folded = _fold_hint(hint)
+    if hint in _WHOLE_TOKEN_HINTS or " " in folded:
+        # Whole-token hints and multi-word phrases match on token boundaries.
+        return f" {folded} " in haystack
+    return folded in haystack
 
 
 def _any_hint(haystack: str, hints: Tuple[str, ...]) -> bool:
     return any(_hint_in(haystack, hint) for hint in hints)
 
 
+def _has_in_attribute(raw: str) -> bool:
+    """Whether the raw descriptor text carries an ``[in]`` / ``[in, out]`` attribute."""
+    return _IN_ATTRIBUTE.search(raw.lower()) is not None
+
+
+def _wire_signal(tokens: str, raw: str) -> bool:
+    return _any_hint(tokens, WIRE_HINTS) or _has_in_attribute(raw)
+
+
+def _strip_c_qualifiers(kind_text: str) -> str:
+    """Drop C type qualifiers from ``kind`` when it reads as a C type.
+
+    A demangled prototype gives ``wchar_t const *``; its ``const`` qualifies the
+    pointee and says nothing about where the value came from. A bare ``const``
+    (no pointer, reference or base type word) is left alone: there it is the
+    provenance word itself.
+    """
+    words = _C_WORD.findall(kind_text.lower())
+    looks_like_type = "*" in kind_text or "&" in kind_text or any(word in _C_TYPE_WORDS for word in words)
+    if not looks_like_type:
+        return kind_text
+    return " ".join(word for word in words if word not in _C_QUALIFIERS)
+
+
 def _kind_is_wire(kind_text: str) -> bool:
-    token = _IDENT.sub("_", kind_text.strip()).strip("_")
+    token = _IDENT.sub("_", kind_text.strip().lower()).strip("_")
     if token.startswith("fc_"):
         token = token[3:]
+        if token in _FC_WIRE_KIND_TOKENS:
+            return True
     return token in _WIRE_KIND_TOKENS
 
 
@@ -143,7 +216,9 @@ def classify_source(name: object, kind: object = None, origin: object = None,
 
     An explicit ``tier`` that names a known tier wins. Otherwise the ``origin``
     and ``kind`` descriptors (and, weakly, the ``name``) are matched against the
-    hint tables, most-specific first: a constant literal, then a negated
+    hint tables, most-specific first: a constant literal (a constant word in the
+    ``kind`` alone does not override a wire ``origin``, and C type qualifiers
+    such as the ``const`` in ``wchar_t const *`` are ignored), then a negated
     authentication (``unauthenticated``, a wire value), then an authenticated
     identity, then a wire / ``[in]`` value, then a local derivation. The short
     hints ``const`` and ``imm`` match only as whole tokens. A source no
@@ -157,13 +232,19 @@ def classify_source(name: object, kind: object = None, origin: object = None,
         return explicit, (f"caller declared tier {explicit.value}",)
 
     name_text = fold_text(name)
-    kind_text = fold_text(kind)
+    kind_text = _strip_c_qualifiers(fold_text(kind))
     origin_text = fold_text(origin)
-    descriptor = _tokens(f"{origin_text} {kind_text}")
+    raw_descriptor = f"{origin_text} {kind_text}"
+    descriptor = _tokens(raw_descriptor)
+    origin_tokens = _tokens(origin_text)
     name_tokens = _tokens(name_text)
 
-    # Constant: a literal / immediate, or an attached constant value with nothing wire-ish.
-    if _any_hint(descriptor, CONSTANT_HINTS):
+    # Constant: a literal / immediate. A constant word in the origin always wins;
+    # one in the kind alone does not override an explicit wire origin.
+    kind_constant = (_any_hint(_tokens(kind_text), CONSTANT_HINTS)
+                     and not _wire_signal(origin_tokens, origin_text)
+                     and not _NEGATED_AUTH.search(origin_tokens))
+    if _any_hint(origin_tokens, CONSTANT_HINTS) or kind_constant:
         reasons.append("origin or kind marks a compile-time constant")
         return TrustTier.CONSTANT, tuple(reasons)
 
@@ -178,7 +259,7 @@ def classify_source(name: object, kind: object = None, origin: object = None,
         return TrustTier.AUTHENTICATED_CALLER, tuple(reasons)
 
     # Wire: an [in] parameter, a request buffer, an unauthenticated remote value.
-    if _any_hint(descriptor, WIRE_HINTS) or _kind_is_wire(kind_text):
+    if _wire_signal(descriptor, raw_descriptor) or _kind_is_wire(kind_text):
         reasons.append("origin or kind marks an unauthenticated wire / [in] value")
         return TrustTier.WIRE_UNTRUSTED, tuple(reasons)
 
@@ -194,7 +275,7 @@ def classify_source(name: object, kind: object = None, origin: object = None,
     if _any_hint(name_tokens, AUTHENTICATED_HINTS):
         reasons.append("source name suggests a caller-identity value")
         return TrustTier.AUTHENTICATED_CALLER, tuple(reasons)
-    if _any_hint(name_tokens, WIRE_HINTS):
+    if _wire_signal(name_tokens, name_text):
         reasons.append("source name suggests an unauthenticated wire value")
         return TrustTier.WIRE_UNTRUSTED, tuple(reasons)
     if has_value:

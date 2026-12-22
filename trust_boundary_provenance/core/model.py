@@ -120,8 +120,9 @@ class Limits:
     classified, every forward-reach edge, every guard evaluated) across the
     whole component, so a product of in-cap lists (many handlers, each with many
     edges, each carrying many guards) cannot multiply into unbounded work.
-    Exceeding ``max_work`` raises :class:`~.errors.LimitError`; nothing is
-    silently truncated.
+    Exceeding ``max_work`` raises :class:`~.errors.LimitError` (or, when the
+    caller opts in, ends the analysis early with a truncated, warned report);
+    nothing is silently truncated.
     """
 
     max_handlers: int = 65536
@@ -199,6 +200,10 @@ class Report:
     warnings: Tuple[str, ...] = ()
     truncated: bool = False
     handlers_seen: int = 0
+    #: The analysis option the rows were computed with: whether an ``UNKNOWN``
+    #: source counts as a boundary tier. The renderers use it so the per-source
+    #: and per-edge boundary flags agree with the verdict buckets.
+    treat_unknown_as_untrusted: bool = True
 
     @property
     def exposed(self) -> Tuple[HandlerRow, ...]:

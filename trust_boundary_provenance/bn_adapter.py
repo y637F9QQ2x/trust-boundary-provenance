@@ -83,6 +83,19 @@ def show_report(bv: Any, title: str, markdown: str, plaintext: str) -> None:
         log("info", plaintext)
 
 
+def _json_type(value: Any) -> str:
+    """The JSON name of a decoded value's type (for error messages)."""
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    return "null" if value is None else type(value).__name__
+
+
 def _coerce_json(raw: str, where: str) -> Any:
     try:
         data = json.loads(raw)
@@ -94,7 +107,9 @@ def _coerce_json(raw: str, where: str) -> Any:
         # RecursionError, so every malformed-input path raises one type.
         raise ParseError(f"{where} is nested too deeply to parse") from exc
     if not isinstance(data, dict):
-        raise ParseError(f"{where} must be a JSON object describing one component")
+        raise ParseError(f"{where} must be a JSON object describing one component, such as "
+                         f"{{\"name\": ..., \"handlers\": [...]}}; found a JSON {_json_type(data)}"
+                         + ("; export one component per file" if isinstance(data, list) else ""))
     return data
 
 

@@ -186,3 +186,23 @@ def test_read_component_metadata_backend_failure_is_a_problem():
     bv.metadata_error = RuntimeError("backend down")
     data, problem = adapter.read_component_metadata(bv)
     assert data is None and "backend down" in problem
+
+
+def test_top_level_array_message_names_the_expected_shape(tmp_path):
+    path = tmp_path / "list.json"
+    path.write_text('[{"handlers": []}]', encoding="utf-8")
+    with pytest.raises(ParseError) as caught:
+        adapter.load_component_file(str(path))
+    message = str(caught.value)
+    assert "must be a JSON object" in message and '"handlers": [...]' in message
+    assert "found a JSON array" in message and "one component per file" in message
+
+
+@pytest.mark.parametrize("raw, name", [('"x"', "string"), ("1", "number"), ("true", "boolean"), ("null", "null")])
+def test_non_object_json_names_its_type(tmp_path, raw, name):
+    path = tmp_path / "scalar.json"
+    path.write_text(raw, encoding="utf-8")
+    with pytest.raises(ParseError) as caught:
+        adapter.load_component_file(str(path))
+    assert f"found a JSON {name}" in str(caught.value)
+    assert "one component per file" not in str(caught.value)

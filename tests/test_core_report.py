@@ -119,3 +119,117 @@ def test_markdown_escapes_component_and_binary_meta():
     assert "evil" in meta_line and "Injected" in meta_line
     assert "evil\nInjected" not in meta_line
     assert "\\|" in meta_line  # the pipe in the name is escaped
+
+
+# --- option-consistent flags, detail sections, ranking ----------------------------------------
+
+from trust_boundary_provenance.core.model import Exposure, HandlerRow, Report, TrustTier  # noqa: E402
+
+UNKNOWN_COMPONENT = {"handlers": [{"name": "M", "sources": [{"name": "Mystery"}],
+                                   "reaches": [{"source": "Mystery", "operation": "memcpy"}]}]}
+
+
+def test_unknown_flags_follow_the_option_off():
+    data = build_provenance_map(UNKNOWN_COMPONENT, limits=SMALL, treat_unknown_as_untrusted=False)
+    row = data["rows"][0]
+    assert row["exposure"] == "trusted-only" and row["boundary_reads"] == []
+    assert row["trusted_reads"][0]["is_boundary_read"] is False
+    assert row["sources"][0]["is_boundary"] is False
+    assert "unestablished-provenance" in row["reasons"][0]
+
+
+def test_unknown_flags_unchanged_by_default():
+    data = build_provenance_map(UNKNOWN_COMPONENT, limits=SMALL)
+    row = data["rows"][0]
+    assert row["boundary_reads"][0]["is_boundary_read"] is True
+    assert row["sources"][0]["is_boundary"] is True
+
+
+def test_known_tier_flags_do_not_depend_on_the_option():
+    for option in (True, False):
+        data = build_provenance_map(COMPONENT, limits=SMALL, treat_unknown_as_untrusted=option)
+        hot, safe = data["rows"]
+        assert hot["sources"][0]["is_boundary"] is True and hot["boundary_reads"][0]["is_boundary_read"] is True
+        assert safe["sources"][0]["is_boundary"] is False and safe["trusted_reads"][0]["is_boundary_read"] is False
+
+
+def test_json_keys_are_unchanged():
+    data = build_provenance_map(COMPONENT, limits=SMALL)
+    assert set(data) == {"component", "binary", "handlers_seen", "handlers_analyzed", "truncated", "warnings",
+                         "exposure_counts", "tier_counts", "exposed_handlers", "rows"}
+    assert set(data["rows"][0]) == {"name", "address", "exposure", "score", "is_exposed", "worst_tier", "sources",
+                                    "boundary_reads", "revalidated_reads", "trusted_reads", "unresolved_sources",
+                                    "reasons"}
+
+
+DETAIL = {"name": "svc", "handlers": [
+    {"name": "Mixed", "address": "0x10",
+     "sources": [{"name": "Buf", "origin": "wire [in]"}, {"name": "Len", "origin": "wire"},
+                 {"name": "Left", "origin": "wire"}],
+     "reaches": [{"source": "Buf", "operation": "memcpy"},
+                 {"source": "Len", "operation": "alloc", "guards": ["ProbeForRead"]},
+                 {"source": "typo", "operation": "store"}]},
+]}
+
+
+def test_markdown_detail_section():
+    md = markdown_report(analyze_component(DETAIL, limits=SMALL), "T")
+    assert "## Handler details" in md and "### Mixed (0x10)" in md
+    assert "- Source Buf: wire-untrusted (" in md
+    assert "- Boundary read: Buf (wire-untrusted) -> memcpy [copy]" in md
+    assert "- Revalidated read: Len (wire-untrusted) -> alloc [allocation], revalidated by ProbeForRead" in md
+    assert "- Unresolved source: Left" in md
+    assert "- Reason: note:" in md and "'typo'" in md
+    assert "are treated as untrusted." in md
+    # The table and the meta line keep their positions.
+    assert md.splitlines()[2] == "svc"
+    assert "| Handler | Address | Exposure | Score | Worst tier | Boundary reads |" in md
+
+
+def test_markdown_detail_escapes_and_explicit_revalidation_without_name():
+    md = markdown_report(analyze_component({"handlers": [
+        {"name": "a|b\nc", "sources": [{"name": "x|y", "origin": "wire"}],
+         "reaches": [{"source": "x|y", "operation": "op", "revalidated": True}]},
+        {"sources": [{"origin": "wire"}], "reaches": [{"operation": ""}]},
+    ]}, limits=SMALL), "T", include_unexposed=True)
+    assert "### a\\|b c" in md and "- Source x\\|y: wire-untrusted" in md
+    assert "-> op [other], revalidated\n" in md
+    assert "### (unnamed)" in md and "Source (empty name)" in md and "-> (unnamed) [other]" in md
+
+
+def test_settings_line_when_option_off():
+    report = analyze_component(UNKNOWN_COMPONENT, limits=SMALL, treat_unknown_as_untrusted=False)
+    assert "are not treated as untrusted." in markdown_report(report, "T")
+    assert "are not treated as untrusted." in plaintext_report(report, "T")
+
+
+def test_plaintext_detail_lines():
+    text = plaintext_report(analyze_component(DETAIL, limits=SMALL), "T")
+    assert "    - Boundary read: Buf (wire-untrusted) -> memcpy [copy]" in text
+    assert "    - Unresolved source: Left" in text
+    assert "    - Source Len: wire-untrusted" in text
+
+
+def _row(name, score, reads, tier=TrustTier.WIRE_UNTRUSTED):
+    from trust_boundary_provenance.core.model import BoundaryRead, OperationKind
+
+    edges = tuple(BoundaryRead("s", tier, f"op{i}", OperationKind.OTHER, False) for i in range(reads))
+    exposure = Exposure.UNVALIDATED_WIRE if score == 90 else Exposure.UNVALIDATED_CALLER
+    return HandlerRow(name, "", exposure, score, boundary_reads=edges, worst_tier=tier)
+
+
+def test_ties_rank_by_boundary_reads_then_known_tier_then_name():
+    rows = (_row("a", 90, 1), _row("b", 90, 3), _row("c", 90, 3, TrustTier.UNKNOWN), _row("d", 60, 9),
+            _row("e", 90, 3))
+    report = Report(rows=rows)
+    md = markdown_report(report, "T")
+    order = [line.split("|")[1].strip() for line in md.splitlines() if line.startswith("| ") and "---" not in line
+             and "Handler" not in line]
+    assert order == ["b", "e", "c", "a", "d"]
+    # The JSON keeps the input order and the scores.
+    data = report_to_dict(report)
+    assert [row["name"] for row in data["rows"]] == ["a", "b", "c", "d", "e"]
+    assert [row["score"] for row in data["rows"]] == [90, 90, 90, 60, 90]
+    text = plaintext_report(report, "T")
+    headers = [line.split(":")[0] for line in text.splitlines() if line[:1].islower() and ": " in line]
+    assert headers == ["b", "e", "c", "a", "d"]

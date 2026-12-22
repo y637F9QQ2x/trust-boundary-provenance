@@ -17,7 +17,7 @@ PACKAGE_DIR = "trust_boundary_provenance"
 PACKAGE = os.path.join(ROOT, PACKAGE_DIR)
 CORE = os.path.join(PACKAGE, "core")
 BN_FILES = {os.path.join(PACKAGE, name) for name in ("bn_adapter.py", "plugin.py")}
-CORE_MODULES = ("errors", "model", "sources", "reach", "report")
+CORE_MODULES = ("coerce", "errors", "model", "sources", "reach", "report")
 
 
 def _python_files(base: str) -> list:

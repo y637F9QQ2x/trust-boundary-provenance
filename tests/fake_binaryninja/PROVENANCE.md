@@ -2,7 +2,7 @@
 
 The `tests/fake_binaryninja/binaryninja/` package is a small stand-in for the Binary Ninja
 Python API, written for this project's tests. It reproduces, from the public API, only the
-class names, method names, signatures and enumeration values that Coercion Gadget Finder
+class names, method names, signatures and enumeration values that Trust-Boundary Provenance Map
 calls, so the tests can run without a licensed Binary Ninja core. No source code is copied
 from Binary Ninja; `tests/test_api_conformance.py` checks the stand-in against a real
 installation when one is present.

@@ -99,3 +99,40 @@ def test_unknown_when_no_signal():
 def test_classifier_is_total_on_hostile_scalars():
     tier, _ = classify_source(10 ** 5000, kind=["x"], origin={"k": "v"})
     assert tier == TrustTier.UNKNOWN
+
+
+# --- token-boundary hint matching (negated authentication, short constant hints) ---------------
+
+
+@pytest.mark.parametrize("origin", [
+    "unauthenticated remote client", "unauthenticated request", "unauthenticated remote",
+    "non-authenticated caller", "not authenticated", "pre-auth client value",
+])
+def test_negated_authentication_is_wire_not_authenticated(origin):
+    tier, reasons = classify_source("x", origin=origin)
+    assert tier == TrustTier.WIRE_UNTRUSTED
+    assert "unauthenticated" in reasons[0]
+
+
+def test_negated_authentication_in_name_is_wire():
+    tier, reasons = classify_source("unauthenticated_buffer")
+    assert tier == TrustTier.WIRE_UNTRUSTED
+    assert "name" in reasons[0]
+
+
+def test_authenticated_still_authenticated_after_negation_fix():
+    assert classify_source("x", origin="authenticated caller")[0] == TrustTier.AUTHENTICATED_CALLER
+
+
+@pytest.mark.parametrize("origin", [
+    "wire request, trimmed", "recv buffer constructed by client", "swimming in the request",
+    "network packet, constrained", "dimm wire field",
+])
+def test_short_constant_hints_do_not_match_inside_words(origin):
+    tier, _ = classify_source("x", origin=origin)
+    assert tier == TrustTier.WIRE_UNTRUSTED
+
+
+@pytest.mark.parametrize("origin, kind", [("imm", ""), ("const", ""), ("", "const"), ("imm operand", "")])
+def test_short_constant_hints_match_as_whole_tokens(origin, kind):
+    assert classify_source("x", kind=kind, origin=origin)[0] == TrustTier.CONSTANT

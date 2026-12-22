@@ -1,6 +1,6 @@
 """Minimal stand-in for the Binary Ninja Python API, used only by the tests.
 
-Only the names Coercion Gadget Finder touches exist here.  Signatures, property
+Only the names Trust-Boundary Provenance Map touches exist here.  Signatures, property
 names and enum values follow the Binary Ninja 6.0 Python API
 (``tests/test_api_conformance.py`` compares them with a local installation when
 one is available).  State the tests inspect (registered commands, log lines,
@@ -238,6 +238,64 @@ class PluginCommand:
 
 
 # ---------------------------------------------------------------------------
+# background tasks
+# ---------------------------------------------------------------------------
+
+
+class BackgroundTask:
+    """Records progress text and the cancel flag like ``binaryninja.plugin.BackgroundTask``."""
+
+    def __init__(self, initial_progress_text: str = "", can_cancel: bool = False, handle: Any = None) -> None:
+        self.progress_history: List[str] = []
+        self.can_cancel = can_cancel
+        self.cancelled = False
+        self.finished = False
+        self.progress = initial_progress_text
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "progress" and "progress_history" in self.__dict__:
+            self.__dict__["progress_history"].append(str(value))
+        object.__setattr__(self, name, value)
+
+    def finish(self) -> None:
+        self.finished = True
+
+    def cancel(self) -> None:
+        self.cancelled = True
+
+
+TASKS: List["BackgroundTaskThread"] = []
+#: When True, every task is cancelled as soon as it starts (models the user pressing Cancel).
+CANCEL_TASKS = False
+
+
+class BackgroundTaskThread(BackgroundTask):
+    """``start()`` runs ``run()`` synchronously so tests can inspect the outcome right away."""
+
+    def __init__(self, initial_progress_text: str = "", can_cancel: bool = False) -> None:
+        super().__init__(initial_progress_text, can_cancel)
+        self.started = False
+
+    def run(self) -> None:
+        pass
+
+    def start(self) -> None:
+        if self.started:
+            raise RuntimeError("Can not call run more than once per thread")
+        self.started = True
+        TASKS.append(self)
+        if CANCEL_TASKS and self.can_cancel:
+            self.cancel()
+        try:
+            self.run()
+        finally:
+            self.finish()
+
+    def join(self, timeout: Optional[float] = None) -> None:
+        return None
+
+
+# ---------------------------------------------------------------------------
 # interaction (scripted answers)
 # ---------------------------------------------------------------------------
 
@@ -322,8 +380,10 @@ class BinaryView:
 
 def reset() -> None:
     """Forget everything recorded so far (registrations, logs, prompts, messages)."""
-    global UI_ENABLED
+    global UI_ENABLED, CANCEL_TASKS
     LOG.clear()
+    TASKS.clear()
+    CANCEL_TASKS = False
     RESPONSES.clear()
     PROMPTS.clear()
     MESSAGES.clear()

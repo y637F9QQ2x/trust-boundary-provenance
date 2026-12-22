@@ -20,9 +20,10 @@ revalidation. It emits no exploit and performs no action.
 
 from __future__ import annotations
 
+import itertools
 import re
 from types import MappingProxyType
-from typing import Any, List, Mapping, Sequence, Tuple
+from typing import Any, Callable, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from .coerce import bounded_text, fold_text, opt_int
 from .errors import LimitError, ParseError
@@ -103,6 +104,18 @@ REVALIDATION_OPS = frozenset({
 #: Separator pattern used to split an operation name into tokens.
 _OP_SEP = re.compile(r"[^a-z0-9]+")
 
+#: Binary Ninja default names for unnamed code and data (``sub_401000``,
+#: ``j_sub_401000``, ``data_404000``): never a known mnemonic, so they are not
+#: matched against the operation table (``sub`` would read as arithmetic).
+_AUTO_NAME = re.compile(r"(?:j_)*(?:sub|data)_[0-9a-f]*[0-9][0-9a-f]*")
+
+#: Tokens that negate a following guard token: ``skip_verify``, ``no_validate``,
+#: ``bypass_sanitize`` and ``copy_without_verify`` are not revalidations.
+_NEGATION_TOKENS = frozenset({
+    "skip", "skipped", "no", "not", "non", "bypass", "bypassed", "without", "disable", "disabled",
+    "ignore", "ignored", "omit", "unchecked",
+})
+
 
 class _WorkBudget:
     """A per-analysis counter that bounds the aggregate scanning work.
@@ -135,6 +148,48 @@ class _WorkBudget:
             )
 
 
+def _fold_name(name: object) -> str:
+    """Drop any namespace / module prefix and leading underscores, and lowercase."""
+    text = fold_text(name).strip()
+    for separator in ("!", "::", "."):
+        if separator in text:
+            text = text.rsplit(separator, 1)[-1]
+    return text.lstrip("_").lower()
+
+
+def _split_name(name: object) -> Tuple[str, List[str]]:
+    """The alnum-only concatenation of an operation name and its separator-split tokens."""
+    tokens = [token for token in _OP_SEP.split(_fold_name(name)) if token]
+    return "".join(tokens), tokens
+
+
+def _base_forms(base: str) -> Iterator[str]:
+    """``base`` with its trailing ``A``/``W`` and ``Ex`` / digit trimmings."""
+    forms = [base]
+    if base[-1:] in ("a", "w") and len(base) > 1:
+        forms.append(base[:-1])
+    for form in forms:
+        yield form
+        yield form.rstrip("0123456789")
+        if form.endswith("ex"):
+            yield form[:-2]
+
+
+def _keys_of(bases: Iterable[str]) -> Iterator[str]:
+    """Candidate lookup keys for the given bases, in order, each yielded once.
+
+    Deduplication uses a set (linear in the key count, never the quadratic
+    list-membership scan a many-token name would otherwise cost), and the keys
+    are produced lazily so a caller that finds a match stops early.
+    """
+    seen = set()
+    for base in bases:
+        for candidate in _base_forms(base):
+            if candidate and candidate not in seen:
+                seen.add(candidate)
+                yield candidate
+
+
 def _lookup_keys(name: object) -> List[str]:
     """Candidate lookup keys for an operation name.
 
@@ -145,24 +200,13 @@ def _lookup_keys(name: object) -> List[str]:
     and an underscored or spaced guard name (``sanitize_input``) by one of its
     tokens, without ever raising on hostile input.
     """
-    text = fold_text(name).strip()
-    for separator in ("!", "::", "."):
-        if separator in text:
-            text = text.rsplit(separator, 1)[-1]
-    text = text.lstrip("_").lower()
-    tokens = [token for token in _OP_SEP.split(text) if token]
-    concat = "".join(tokens)
-    keys: List[str] = []
-    for base in [concat] + tokens:
-        forms = [base]
-        if base[-1:] in ("a", "w") and len(base) > 1:
-            forms.append(base[:-1])
-        for form in forms:
-            for candidate in (form, form.rstrip("0123456789"),
-                              form[:-2] if form.endswith("ex") else form):
-                if candidate and candidate not in keys:
-                    keys.append(candidate)
-    return keys
+    concat, tokens = _split_name(name)
+    return list(_keys_of([concat] + tokens))
+
+
+def _name_cost(name: object) -> int:
+    """Work units one operation or guard name costs: one per token, at least one."""
+    return max(1, len(_split_name(name)[1]))
 
 
 def classify_operation(name: object, declared_kind: object = None) -> OperationKind:
@@ -178,16 +222,34 @@ def classify_operation(name: object, declared_kind: object = None) -> OperationK
         for kind in OperationKind:
             if token == kind.value:
                 return kind
-    for candidate in _lookup_keys(name):
+    if _AUTO_NAME.fullmatch(_fold_name(name)):
+        return OperationKind.OTHER
+    concat, tokens = _split_name(name)
+    for candidate in _keys_of([concat] + tokens):
         found = OPERATION_KINDS.get(candidate)
         if found is not None:
             return found
     return OperationKind.OTHER
 
 
+def _unnegated_tokens(tokens: List[str]) -> Iterator[str]:
+    """The tokens before the first negation token (``skip``, ``no``, ``without``, ...)."""
+    for token in tokens:
+        if token in _NEGATION_TOKENS:
+            return
+        yield token
+
+
 def is_revalidation(name: object) -> bool:
-    """Whether an operation name is a recognized revalidation (access check, re-auth, sanitizer, bounds check)."""
-    for candidate in _lookup_keys(name):
+    """Whether an operation name is a recognized revalidation (access check, re-auth, sanitizer, bounds check).
+
+    The concatenated name always counts; a single token counts only when no
+    negation token (``skip``, ``no``, ``bypass``, ``without``, ``disable``, ...)
+    precedes it, so ``skip_verify`` or ``copy_without_verify`` is not a
+    revalidation while ``verify_no_overflow`` still is.
+    """
+    concat, tokens = _split_name(name)
+    for candidate in _keys_of(itertools.chain([concat], _unnegated_tokens(tokens))):
         if candidate in REVALIDATION_OPS:
             return True
     return False
@@ -253,14 +315,15 @@ def _revalidated(item: Mapping[str, Any], limits: Limits, where: str,
     single = item.get("revalidation")
     if single is not None and is_revalidation(single):
         return True, bounded_text(single, limits.max_name_len, where)
-    guards = item.get("guards")
-    if isinstance(guards, Sequence) and not isinstance(guards, (str, bytes)):
-        if len(guards) > limits.max_reaches:
-            raise LimitError(f"more than {limits.max_reaches} guards", where=where)
-        budget.spend(len(guards), where)
-        for guard in guards:
-            if is_revalidation(guard):
-                return True, bounded_text(guard, limits.max_name_len, where)
+    guards = _sequence(item.get("guards"), f"{where} guards")
+    if len(guards) > limits.max_reaches:
+        raise LimitError(f"more than {limits.max_reaches} guards", where=where)
+    budget.spend(len(guards), where)
+    for guard in guards:
+        # One unit per guard is already spent; a many-token name pays per token.
+        budget.spend(_name_cost(guard) - 1, where)
+        if is_revalidation(guard):
+            return True, bounded_text(guard, limits.max_name_len, where)
     return False, ""
 
 
@@ -276,6 +339,8 @@ def _reach_edges(raw_reach: Sequence[Any], tiers: Mapping[str, TrustTier], limit
                               f"{where} reach {index}")
         operation = bounded_text(item.get("operation") or item.get("op") or item.get("sink"),
                                  limits.max_name_len, f"{where} reach {index}")
+        # One unit per edge is already spent; a many-token name pays per token.
+        budget.spend(_name_cost(operation) - 1, f"{where} reach {index}")
         op_kind = classify_operation(operation, item.get("op_kind"))
         revalidated, revalidation = _revalidated(item, limits, f"{where} reach {index}", budget)
         tier = tiers.get(source, TrustTier.UNKNOWN)
@@ -322,12 +387,20 @@ def _source_tiers(sources: Tuple[SourceInfo, ...]) -> Tuple[Mapping[str, TrustTi
 
 
 def _analyze_handler(entry: Mapping[str, Any], index: int, limits: Limits,
-                     treat_unknown_as_untrusted: bool, budget: "_WorkBudget") -> HandlerRow:
+                     treat_unknown_as_untrusted: bool, budget: "_WorkBudget",
+                     warnings: Optional[List[str]] = None) -> HandlerRow:
     where = f"handler {index}"
     name = bounded_text(entry.get("name") or entry.get("handler"), limits.max_name_len, where)
-    addr = opt_int(entry.get("address") if "address" in entry else entry.get("addr"),
-                   limits.max_name_len, where)
+    raw_addr = entry.get("address") if "address" in entry else entry.get("addr")
+    addr = opt_int(raw_addr, limits.max_name_len, where)
     address = f"0x{addr:x}" if addr is not None and addr >= 0 else ""
+    notes: List[str] = []
+    if not address and raw_addr is not None and not (isinstance(raw_addr, str) and not raw_addr.strip()):
+        # A present but unusable address is surfaced, never silently blanked.
+        notes.append(f"{where} ({name or 'unnamed'}): the address value ({type(raw_addr).__name__}) is not a "
+                     "non-negative integer or 0x hex string, so no address is shown")
+        if warnings is not None:
+            warnings.extend(notes)
 
     sources = _classify_sources(_sequence(entry.get("sources"), f"{where} sources"), limits, where, budget)
     tiers, ambiguous_tiers = _source_tiers(sources)
@@ -388,7 +461,7 @@ def _analyze_handler(entry: Mapping[str, Any], index: int, limits: Limits,
     elif sources:
         exposure = Exposure.TRUSTED_ONLY
         reasons.append("only locally-derived or constant sources")
-        worst_tier = max((source.tier for source in sources), key=tier_rank)
+        worst_tier = min((source.tier for source in sources), key=tier_rank)
     else:
         exposure = Exposure.NO_SOURCE
         reasons.append("no input sources enumerated for this handler")
@@ -397,6 +470,7 @@ def _analyze_handler(entry: Mapping[str, Any], index: int, limits: Limits,
     if ambiguous_tiers:
         reasons.append("note: two or more sources share a name with different trust tiers; "
                        "each forward-reach to that name was resolved to the least-trusted of them")
+    reasons.extend(f"note: {note}" for note in notes)
 
     return HandlerRow(
         name=name,
@@ -421,7 +495,8 @@ def analyze_handler(handler: Any, *, limits: Limits = DEFAULT_LIMITS,
 
 
 def analyze_component(component: Any, *, limits: Limits = DEFAULT_LIMITS,
-                      treat_unknown_as_untrusted: bool = True) -> Report:
+                      treat_unknown_as_untrusted: bool = True,
+                      progress: Optional[Callable[[int, int], None]] = None) -> Report:
     """Analyze one component and return its provenance :class:`.model.Report`.
 
     ``component`` is the structured Binary Ninja analysis data: a mapping with an
@@ -431,6 +506,11 @@ def analyze_component(component: Any, *, limits: Limits = DEFAULT_LIMITS,
     larger than ``limits`` is truncated and the report records it (``truncated``
     and a warning naming "at least" how many handlers there were), never dropped
     silently.
+
+    ``progress``, when given, is called as ``progress(done, total)`` before each
+    handler is analyzed and once at the end. A caller running the analysis in a
+    cancellable background task may raise its own exception from it to abort;
+    that exception propagates unchanged.
     """
     data = _require_mapping(component, "component")
     name = bounded_text(data.get("name") or data.get("component"), limits.max_name_len, "component")
@@ -448,9 +528,15 @@ def analyze_component(component: Any, *, limits: Limits = DEFAULT_LIMITS,
 
     budget = _WorkBudget(limits.max_work)
     rows: List[HandlerRow] = []
+    count = len(processed)
     for index, entry in enumerate(processed):
+        if progress is not None:
+            progress(index, count)
         item = _require_mapping(entry, f"handlers[{index}]")
-        rows.append(_analyze_handler(item, index, limits, treat_unknown_as_untrusted, budget))
+        rows.append(_analyze_handler(item, index, limits, treat_unknown_as_untrusted, budget, warnings))
+
+    if progress is not None:
+        progress(count, count)
 
     return Report(component=name, binary=binary, rows=tuple(rows), warnings=tuple(warnings),
                   truncated=truncated, handlers_seen=total)

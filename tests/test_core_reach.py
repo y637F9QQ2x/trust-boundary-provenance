@@ -332,3 +332,131 @@ def test_work_budget_allows_realistic_input():
                 for i in range(200)]
     report = analyze_component({"handlers": handlers})
     assert len(report.rows) == 200
+
+
+# --- regression tests for the audit fixes -----------------------------------------------------
+
+from trust_boundary_provenance.core import reach as _reach  # noqa: E402
+
+
+def test_trusted_only_worst_tier_is_the_least_trusted():
+    row = analyze_handler(_handler(
+        sources=[{"name": "K", "origin": "constant"}, {"name": "T", "origin": "local derived"}],
+        reaches=[{"source": "K", "operation": "memcpy"}],
+    ), limits=SMALL)
+    assert row.exposure is Exposure.TRUSTED_ONLY
+    assert row.worst_tier is TrustTier.LOCALLY_DERIVED
+
+
+def test_trusted_only_reports_unknown_as_worst_when_option_off():
+    row = analyze_handler(_handler(
+        sources=[{"name": "K", "origin": "constant"}, {"name": "Mystery"}],
+        reaches=[{"source": "Mystery", "operation": "memcpy"}],
+    ), limits=SMALL, treat_unknown_as_untrusted=False)
+    assert row.exposure is Exposure.TRUSTED_ONLY
+    assert row.worst_tier is TrustTier.UNKNOWN
+
+
+@pytest.mark.parametrize("name", [
+    "skip_verify", "no_validate", "bypass_sanitize", "copy_without_verify", "disable_access_check",
+    "SkipValidate", "ignore bounds check",
+])
+def test_negated_guard_is_not_revalidation(name):
+    assert not is_revalidation(name)
+
+
+@pytest.mark.parametrize("name", ["verify_no_overflow", "validate_input", "sanitize_input", "SeAccessCheck"])
+def test_guard_with_trailing_negation_still_revalidates(name):
+    assert is_revalidation(name)
+
+
+def test_negated_guard_does_not_mask_a_boundary_read():
+    row = analyze_handler(_handler(
+        sources=[{"name": "Buf", "origin": "wire"}],
+        reaches=[{"source": "Buf", "operation": "memcpy", "guards": ["skip_verify", "no_validate"]}],
+    ), limits=SMALL)
+    assert row.exposure is Exposure.UNVALIDATED_WIRE
+
+
+@pytest.mark.parametrize("name", ["sub_401000", "j_sub_18000a2f0", "SUB_401000", "data_404000", "mod!sub_401000"])
+def test_binary_ninja_auto_names_are_not_arithmetic(name):
+    assert classify_operation(name) == OperationKind.OTHER
+
+
+def test_plain_sub_mnemonic_is_still_arithmetic():
+    assert classify_operation("sub") == OperationKind.ARITHMETIC
+    assert classify_operation("sub_values") == OperationKind.ARITHMETIC
+
+
+def test_lookup_keys_on_a_many_token_name_are_linear_and_unique():
+    tokens = [a + b for a in "abcdefghijklmnopqrstuvwxyz" for b in "abcdefghijklmnopqrstuvwxyz"]
+    name = "_".join(tokens * 3)[:4096]
+    keys = _reach._lookup_keys(name)
+    assert len(keys) == len(set(keys))
+    assert len(keys) <= 6 * (len(name.split("_")) + 1)
+    assert not is_revalidation(name)
+    assert classify_operation(name) in tuple(OperationKind)
+
+
+def test_many_token_guard_names_are_charged_per_token():
+    # Each guard name has 700 tokens; one unit per guard would allow all of
+    # them, the per-token charge refuses the input with LimitError.
+    name = "_".join("t%d" % i for i in range(700))
+    assert len(name) <= 4096
+    limits = Limits(max_handlers=8, max_sources=8, max_reaches=64, max_name_len=4096, max_work=20000)
+    handler = _handler(sources=[{"name": "A", "origin": "wire"}],
+                       reaches=[{"source": "A", "operation": "memcpy", "guards": [name] * 32}])
+    with pytest.raises(LimitError):
+        analyze_handler(handler, limits=limits)
+
+
+def test_many_token_operation_names_are_charged_per_token():
+    name = "_".join("t%d" % i for i in range(700))
+    limits = Limits(max_handlers=8, max_sources=8, max_reaches=64, max_name_len=4096, max_work=20000)
+    handler = _handler(sources=[{"name": "A", "origin": "wire"}],
+                       reaches=[{"source": "A", "operation": name} for _ in range(32)])
+    with pytest.raises(LimitError):
+        analyze_handler(handler, limits=limits)
+
+
+@pytest.mark.parametrize("address", ["-0x10", "0o777", 4198400.0, "free text", -5, "9" * 5000, ["x"]])
+def test_unusable_address_is_surfaced_not_silently_dropped(address):
+    limits = Limits(max_handlers=8, max_sources=8, max_reaches=8, max_name_len=128)
+    report = analyze_component({"handlers": [_handler(name="H", address=address)]}, limits=limits)
+    row = report.rows[0]
+    assert row.address == ""
+    assert any("address" in warning and "H" in warning for warning in report.warnings)
+    assert any("address" in reason for reason in row.reasons)
+    single = analyze_handler(_handler(name="H", address=address), limits=limits)
+    assert any("address" in reason for reason in single.reasons)
+
+
+def test_absent_or_empty_address_adds_no_warning():
+    for extra in ({}, {"address": None}, {"address": ""}, {"addr": "0x10"}):
+        report = analyze_component({"handlers": [_handler(name="H", **extra)]}, limits=SMALL)
+        assert report.warnings == ()
+
+
+@pytest.mark.parametrize("guards", ["SeAccessCheck", {"g": "SeAccessCheck"}, 7, b"AccessCheck"])
+def test_malformed_guards_raise_parse_error(guards):
+    with pytest.raises(ParseError):
+        analyze_handler(_handler(sources=[{"name": "Buf", "origin": "wire"}],
+                                 reaches=[{"source": "Buf", "operation": "memcpy", "guards": guards}]),
+                        limits=SMALL)
+
+
+def test_progress_callback_is_called_per_handler_and_may_abort():
+    calls = []
+    analyze_component({"handlers": [_handler(name=str(i)) for i in range(3)]}, limits=SMALL,
+                      progress=lambda done, total: calls.append((done, total)))
+    assert calls == [(0, 3), (1, 3), (2, 3), (3, 3)]
+
+    class Stop(Exception):
+        pass
+
+    def stop(done, total):
+        if done == 1:
+            raise Stop()
+
+    with pytest.raises(Stop):
+        analyze_component({"handlers": [_handler(name=str(i)) for i in range(3)]}, limits=SMALL, progress=stop)

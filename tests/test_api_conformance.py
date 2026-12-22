@@ -80,6 +80,10 @@ def parameters(function):
 # (module, class or None, member, expected leading parameters, or None for attributes)
 SIGNATURES = [
     ("plugin.py", "PluginCommand", "register", ["name", "description", "action", "is_valid"]),
+    ("plugin.py", "BackgroundTaskThread", "__init__", ["initial_progress_text", "can_cancel"]),
+    ("plugin.py", "BackgroundTaskThread", "start", []),
+    ("plugin.py", "BackgroundTask", "cancelled", []),
+    ("plugin.py", "BackgroundTask", "progress", []),
     ("settings.py", "Settings", "register_group", ["group", "title"]),
     ("settings.py", "Settings", "register_setting", ["key", "properties"]),
     ("settings.py", "Settings", "contains", ["key"]),

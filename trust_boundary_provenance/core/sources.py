@@ -92,6 +92,15 @@ _WIRE_KIND_TOKENS = frozenset({
 
 _IDENT = re.compile(r"[^a-z0-9]+")
 
+#: Short hints that only count as a whole token: as plain substrings they occur
+#: inside unrelated words ("imm" in "trimmed", "const" in "constructed").
+_WHOLE_TOKEN_HINTS = frozenset({"const", "imm"})
+
+#: A negated authentication ("unauthenticated", "non-authenticated", "not
+#: authenticated", "pre-auth") marks a wire value. It is tested before the
+#: authenticated tier because "authenticated" is a substring of "unauthenticated".
+_NEGATED_AUTH = re.compile(r" (?:un|(?:non|not|no|without|pre) )auth")
+
 
 def _tokens(text: str) -> str:
     """Fold a descriptor to a lowercase token string for substring matching."""
@@ -111,8 +120,14 @@ def normalize_tier(raw: object) -> TrustTier:
     return _TIER_ALIASES.get(text, TrustTier.UNKNOWN)
 
 
+def _hint_in(haystack: str, hint: str) -> bool:
+    if hint in _WHOLE_TOKEN_HINTS:
+        return f" {hint} " in haystack
+    return hint in haystack
+
+
 def _any_hint(haystack: str, hints: Tuple[str, ...]) -> bool:
-    return any(hint in haystack for hint in hints)
+    return any(_hint_in(haystack, hint) for hint in hints)
 
 
 def _kind_is_wire(kind_text: str) -> bool:
@@ -128,8 +143,10 @@ def classify_source(name: object, kind: object = None, origin: object = None,
 
     An explicit ``tier`` that names a known tier wins. Otherwise the ``origin``
     and ``kind`` descriptors (and, weakly, the ``name``) are matched against the
-    hint tables, most-specific first: a constant literal, then an authenticated
-    identity, then a wire / ``[in]`` value, then a local derivation. A source no
+    hint tables, most-specific first: a constant literal, then a negated
+    authentication (``unauthenticated``, a wire value), then an authenticated
+    identity, then a wire / ``[in]`` value, then a local derivation. The short
+    hints ``const`` and ``imm`` match only as whole tokens. A source no
     signal resolves is :attr:`TrustTier.UNKNOWN`. ``has_value`` (a constant value
     was attached) is a constant hint of last resort.
     """
@@ -150,6 +167,11 @@ def classify_source(name: object, kind: object = None, origin: object = None,
         reasons.append("origin or kind marks a compile-time constant")
         return TrustTier.CONSTANT, tuple(reasons)
 
+    # Negated authentication ("unauthenticated remote"): wire, never the authenticated tier.
+    if _NEGATED_AUTH.search(descriptor):
+        reasons.append("origin or kind marks an unauthenticated wire / [in] value")
+        return TrustTier.WIRE_UNTRUSTED, tuple(reasons)
+
     # Authenticated caller: an identity established only after authentication.
     if _any_hint(descriptor, AUTHENTICATED_HINTS):
         reasons.append("origin or kind marks a value established after caller authentication")
@@ -166,6 +188,9 @@ def classify_source(name: object, kind: object = None, origin: object = None,
         return TrustTier.LOCALLY_DERIVED, tuple(reasons)
 
     # Weak fallbacks from the name alone.
+    if _NEGATED_AUTH.search(name_tokens):
+        reasons.append("source name suggests an unauthenticated wire value")
+        return TrustTier.WIRE_UNTRUSTED, tuple(reasons)
     if _any_hint(name_tokens, AUTHENTICATED_HINTS):
         reasons.append("source name suggests a caller-identity value")
         return TrustTier.AUTHENTICATED_CALLER, tuple(reasons)

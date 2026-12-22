@@ -17,7 +17,7 @@ import pytest
 
 from trust_boundary_provenance.core.errors import LimitError, ParseError
 from trust_boundary_provenance.core.model import Limits
-from trust_boundary_provenance.core.reach import classify_operation, is_revalidation
+from trust_boundary_provenance.core.reach import _lookup_keys, classify_operation, is_revalidation
 from trust_boundary_provenance.core.report import build_provenance_map
 from trust_boundary_provenance.core.sources import classify_source, normalize_tier
 
@@ -156,3 +156,21 @@ def test_dos_shaped_input_is_bounded_functionally():
         started = time.perf_counter()
         build_provenance_map({"handlers": [dict(ok) for _ in range(50)]})
         assert time.perf_counter() - started < 30
+
+
+def test_max_length_many_token_names_are_bounded_functionally():
+    # A max-length (4096 char) name made of about 1365 distinct 2-char tokens,
+    # used as an operation and as a guard on every edge. Key generation is
+    # linear in the token count and each name is charged per token, so the
+    # aliased input is refused with LimitError instead of running for hours.
+    letters = "abcdefghijklmnopqrstuvwxyz"
+    tokens = [a + b for a in letters for b in letters]
+    name = "_".join(tokens * 3)[:4096]
+    assert len(name) == 4096 and len(name.split("_")) > 1300
+    keys = _lookup_keys(name)
+    assert len(keys) == len(set(keys)) and len(keys) <= 6 * (len(name.split("_")) + 1)
+    edge = {"source": "A", "operation": name, "guards": [name] * 64}
+    handler = {"name": "H", "sources": [{"name": "A", "origin": "wire [in]"}], "reaches": [edge] * 64}
+    limits = Limits(max_handlers=64, max_sources=8, max_reaches=64, max_name_len=4096, max_work=100000)
+    with pytest.raises(LimitError):
+        build_provenance_map({"handlers": [handler] * 64}, limits=limits)

@@ -149,3 +149,40 @@ def test_write_json(tmp_path):
     out = tmp_path / "out.json"
     adapter.write_json(str(out), '{"a": 1}\n')
     assert out.read_text(encoding="utf-8") == '{"a": 1}\n'
+
+
+# --- present-but-unreadable metadata is told apart from absent metadata -----------------------
+
+
+def test_read_component_metadata_absent_is_not_a_problem():
+    assert adapter.read_component_metadata(binaryninja.BinaryView()) == (None, None)
+    assert adapter.read_component_metadata(None) == (None, None)
+    assert not any(level == "warn" for level, _text, _log in binaryninja.LOG)
+
+
+def test_read_component_metadata_readable():
+    bv = binaryninja.BinaryView()
+    bv.store_metadata(adapter.METADATA_KEY, json.dumps({"handlers": []}))
+    assert adapter.read_component_metadata(bv) == ({"handlers": []}, None)
+
+
+@pytest.mark.parametrize("value, fragment", [
+    ("{not json", "not valid JSON"),
+    ("[" * 40000 + "]" * 40000, "nested too deeply"),
+    ("[1, 2]", "must be a JSON object"),
+    (42, "found int"),
+    (b'{"handlers": []}', "found bytes"),
+])
+def test_read_component_metadata_unreadable_reports_the_reason(value, fragment):
+    bv = binaryninja.BinaryView()
+    bv.store_metadata(adapter.METADATA_KEY, value)
+    data, problem = adapter.read_component_metadata(bv)
+    assert data is None and fragment in problem
+    assert any(level == "warn" and "unreadable" in text for level, text, _log in binaryninja.LOG)
+
+
+def test_read_component_metadata_backend_failure_is_a_problem():
+    bv = binaryninja.BinaryView()
+    bv.metadata_error = RuntimeError("backend down")
+    data, problem = adapter.read_component_metadata(bv)
+    assert data is None and "backend down" in problem

@@ -5,8 +5,9 @@ Ninja loads the plugin. Every command loads the exported component data (from a
 file or from view metadata), runs the pure core, and shows or writes the
 provenance map. The core bounds the total analysis work by ``Limits.max_work``
 (it raises rather than exceed that budget, and the source JSON is capped at
-``bn_adapter.MAX_FILE_BYTES``), so a command runs inline without blocking the UI
-on hostile or oversized input.
+``bn_adapter.MAX_FILE_BYTES``). That cap limits how much work is done, not where
+it runs: prompts run in the command callback, while reading, decoding, analysis
+and rendering run in a cancellable ``BackgroundTaskThread``.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ import binaryninja
 from . import bn_adapter as adapter
 from .core import analyze_component
 from .core.errors import ParseError
+from .core.model import Report
 from .core.report import markdown_report, plaintext_report, report_to_dict
 
 __all__ = ["COMMANDS", "MENU", "SETTINGS", "SETTINGS_GROUP", "Options", "register"]
@@ -89,11 +91,18 @@ def _register_settings() -> None:
             adapter.log("warn", f"could not register setting {key}")
 
 
+class _Cancelled(Exception):
+    """Raised from the progress callback when the user cancels the background task."""
+
+
 def _safe(action: Callable[..., Any]) -> Callable[..., Any]:
     @functools.wraps(action)
     def wrapper(*args: Any) -> Any:
         try:
             return action(*args)
+        except _Cancelled:
+            adapter.log("info", f"{action.__name__}: cancelled")
+            return None
         except ParseError as exc:
             adapter.log("error", f"{action.__name__}: {exc}")
             adapter.show_message(TITLE, str(exc), error=True)
@@ -120,12 +129,67 @@ def _title_for(bv: Any) -> str:
     return f"{TITLE}: {leaf}" if leaf else TITLE
 
 
-def _report(bv: Any, component: Any, options: Options) -> dict:
-    report = analyze_component(component, treat_unknown_as_untrusted=options.treat_unknown_as_untrusted)
+Progress = Callable[[int, int], None]
+
+#: Handlers between two progress-text updates (the cancel flag is polled on every handler).
+_PROGRESS_STEP = 256
+
+
+class _AnalysisTask(binaryninja.BackgroundTaskThread):
+    """Run one command's read, decode, analysis and rendering off the UI thread.
+
+    ``work`` receives a progress callback that the core calls before each
+    handler; it raises :class:`_Cancelled` once the user cancels. The task
+    reports its own errors and shows its own result from ``run()``, because the
+    real ``start()`` returns before ``run()`` executes. ``result`` is populated
+    only for a synchronous caller (the tests' fake API runs ``run()`` inside
+    ``start()``).
+    """
+
+    def __init__(self, work: Callable[[Progress], Any]) -> None:
+        binaryninja.BackgroundTaskThread.__init__(self, f"{TITLE}: analyzing...", True)
+        self._work = work
+        self.result: Any = None
+
+    def _progress(self, done: int, total: int) -> None:
+        if self.cancelled:
+            raise _Cancelled()
+        if done % _PROGRESS_STEP == 0 or done == total:
+            self.progress = f"{TITLE}: analyzed {done} of {total} handler(s)"
+
+    def run(self) -> None:
+        self.result = _safe(self._work)(self._progress)
+
+
+def _run_task(work: Callable[[Progress], Any]) -> Any:
+    task = _AnalysisTask(work)
+    task.start()
+    return task.result
+
+
+def _analyze(component: Any, options: Options, progress: Optional[Progress]) -> Report:
+    report = analyze_component(component, treat_unknown_as_untrusted=options.treat_unknown_as_untrusted,
+                               progress=progress)
+    for warning in report.warnings:
+        adapter.log("warn", warning)
+    return report
+
+
+def _truncation_note(report: Report) -> str:
+    return f"at least {report.handlers_seen} handler(s) present, first {len(report.rows)} analyzed"
+
+
+def _summary(report: Report) -> str:
+    counted = _truncation_note(report) if report.truncated else f"{len(report.rows)} handler(s)"
+    return (f"{len(report.exposed)} exposed handler(s) in {counted} "
+            f"of {report.component or report.binary or 'the component'}")
+
+
+def _report(bv: Any, component: Any, options: Options, progress: Optional[Progress] = None) -> dict:
+    report = _analyze(component, options, progress)
     title = _title_for(bv)
-    summary = (f"{len(report.exposed)} exposed handler(s) in {len(report.rows)} handler(s) "
-               f"of {report.component or report.binary or 'the component'}")
-    adapter.log("info", summary)
+    summary = _summary(report)
+    adapter.log("warn" if report.truncated else "info", summary)
     if options.show_report:
         adapter.show_report(bv, title,
                             markdown_report(report, title, include_unexposed=options.include_unexposed),
@@ -140,19 +204,33 @@ def cmd_analyze_file(bv: Any) -> Optional[dict]:
     path = binaryninja.get_open_filename_input("Exported component analysis (JSON)", "*.json")
     if not path:
         return None
-    component = adapter.load_component_file(_decode_path(path))
-    return _report(bv, component, Options.from_settings())
+    options = Options.from_settings()
+
+    def analyze_file(progress: Progress) -> dict:
+        component = adapter.load_component_file(_decode_path(path))
+        return _report(bv, component, options, progress)
+
+    return _run_task(analyze_file)
 
 
 def cmd_analyze_metadata(bv: Any) -> Optional[dict]:
     """Report the provenance map for the component data stored in this view's metadata."""
-    component = adapter.component_from_metadata(bv)
-    if component is None:
-        adapter.show_message(TITLE, f"This view stores no component data under {adapter.METADATA_KEY}.",
-                             warning=True)
-        adapter.log("warn", f"no component data under {adapter.METADATA_KEY}")
-        return None
-    return _report(bv, component, Options.from_settings())
+    options = Options.from_settings()
+
+    def analyze_metadata(progress: Progress) -> Optional[dict]:
+        component, problem = adapter.read_component_metadata(bv)
+        if problem is not None:
+            adapter.show_message(TITLE, f"The component data under {adapter.METADATA_KEY} is present but "
+                                        f"unreadable: {problem}", warning=True)
+            return None
+        if component is None:
+            adapter.show_message(TITLE, f"This view stores no component data under {adapter.METADATA_KEY}.",
+                                 warning=True)
+            adapter.log("warn", f"no component data under {adapter.METADATA_KEY}")
+            return None
+        return _report(bv, component, options, progress)
+
+    return _run_task(analyze_metadata)
 
 
 def cmd_export_json(bv: Any) -> Optional[str]:
@@ -160,19 +238,28 @@ def cmd_export_json(bv: Any) -> Optional[str]:
     source = binaryninja.get_open_filename_input("Exported component analysis (JSON)", "*.json")
     if not source:
         return None
-    component = adapter.load_component_file(_decode_path(source))
-    options = Options.from_settings()
-    report = analyze_component(component, treat_unknown_as_untrusted=options.treat_unknown_as_untrusted)
     destination = binaryninja.get_save_filename_input("Write the provenance map to", "*.json",
                                                       "provenance-map.json")
     if not destination:
         return None
-    text = json.dumps(report_to_dict(report), indent=2, ensure_ascii=False) + "\n"
-    out = _decode_path(destination)
-    adapter.write_json(out, text)
-    adapter.log("info", f"wrote the provenance map ({len(report.exposed)} exposed handlers) to {out}")
-    adapter.show_message(TITLE, f"Wrote the provenance map ({len(report.exposed)} exposed handlers) to {out}.")
-    return out
+    options = Options.from_settings()
+
+    def export_json(progress: Progress) -> str:
+        component = adapter.load_component_file(_decode_path(source))
+        report = _analyze(component, options, progress)
+        text = json.dumps(report_to_dict(report), indent=2, ensure_ascii=False) + "\n"
+        out = _decode_path(destination)
+        adapter.write_json(out, text)
+        adapter.log("info", f"wrote the provenance map ({len(report.exposed)} exposed handlers) to {out}")
+        message = f"Wrote the provenance map ({len(report.exposed)} exposed handlers) to {out}."
+        if report.truncated:
+            note = f"Input truncated: {_truncation_note(report)}."
+            adapter.log("warn", note)
+            message += f" {note}"
+        adapter.show_message(TITLE, message)
+        return out
+
+    return _run_task(export_json)
 
 
 def _decode_path(value: Any) -> str:

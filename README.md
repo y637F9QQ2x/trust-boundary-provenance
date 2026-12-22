@@ -141,10 +141,9 @@ from any of them.
 
 - Dataflow Labels (https://github.com/y637F9QQ2x/dataflow-labels, MIT) is the
   generic forward label-propagation engine in this suite: the user defines
-  sources, propagators, sanitizers and sinks as JSON rules. It has no fixed,
-  ordered trust-tier taxonomy, no per-handler source enumeration and no
-  "consumed with no intervening revalidation" boundary concept; this map adds
-  those.
+  sources, propagators, sanitizers and sinks as JSON rules. This map adds a
+  fixed, ordered trust-tier taxonomy, a per-handler source enumeration and a
+  "consumed with no intervening revalidation" boundary-read concept.
 - Wire-Identity Trust Flagger
   (https://github.com/y637F9QQ2x/wire-identity-trust, MIT) classifies one
   authorization-decision operand as wire-supplied / locally-verified / unknown
@@ -160,13 +159,13 @@ from any of them.
 - Mole (https://github.com/cyber-defence-campus/mole, Cyber-Defence Campus,
   Apache-2.0) and VulnFanatic (https://github.com/Martyx00/VulnFanatic, by
   Martin Petran, Apache-2.0) are Binary Ninja plugins for generic source-to-sink
-  taint with user-defined patterns; they do not pre-model a graded trust-tier
-  taxonomy or a per-handler provenance map.
+  taint with user-defined patterns. This map adds a graded trust-tier taxonomy
+  and a per-handler provenance map.
 - CodeQL (https://codeql.github.com, GitHub) ships `cpp/tainted-permissions-check`
   and the windows-drivers query pack for untrusted input reaching a security
-  decision. These are source-code query languages with a binary tainted / not
-  model, run on first-party source; this map grades binary input sources into
-  ordered tiers over a stripped binary. The weakness definitions it operationalizes
+  decision. These are queries over source code that track whether a value is
+  tainted; this map grades the input sources in a supplied per-handler analysis
+  export into ordered tiers. The weakness definitions it operationalizes
   are CWE-501 (Trust Boundary Violation) and CWE-807 (Reliance on Untrusted Inputs
   in a Security Decision) from MITRE.
 

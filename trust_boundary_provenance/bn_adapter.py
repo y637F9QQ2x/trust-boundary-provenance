@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Tuple
 
 import binaryninja
 
@@ -27,6 +27,7 @@ __all__ = [
     "component_from_metadata",
     "load_component_file",
     "log",
+    "read_component_metadata",
     "show_message",
     "show_report",
     "ui_enabled",
@@ -117,21 +118,45 @@ def load_component_file(path: str) -> Any:
     return _coerce_json(raw, path)
 
 
-def component_from_metadata(bv: Any, key: str = METADATA_KEY) -> Optional[Any]:
-    """The component data a view stores under ``key`` (None when absent or unreadable)."""
+def read_component_metadata(bv: Any, key: str = METADATA_KEY) -> Tuple[Optional[Any], Optional[str]]:
+    """Read the component data a view stores under ``key``.
+
+    Returns ``(data, None)`` when readable, ``(None, None)`` when nothing is
+    stored, and ``(None, reason)`` when data is present but unreadable (a failed
+    read, invalid or too deeply nested JSON, or a value of the wrong type). Every
+    unreadable case is also logged at warn level, naming the key.
+    """
     getter = getattr(bv, "query_metadata", None) if bv is not None else None
     if not callable(getter):
-        return None
+        return None, None
     try:
         value = getter(key)
-    except Exception:  # KeyError when absent, or any backend failure: treat as absent
-        return None
+    except KeyError:  # nothing stored under the key
+        return None, None
+    except Exception as exc:  # any backend failure is a failed read, not absence
+        return _unreadable(key, f"could not read the metadata: {exc}")
     if isinstance(value, str):
         try:
-            return _coerce_json(value, f"metadata {key}")
-        except ParseError:
-            return None
-    return value if isinstance(value, dict) else None
+            return _coerce_json(value, f"metadata {key}"), None
+        except ParseError as exc:
+            return _unreadable(key, str(exc))
+    if isinstance(value, dict):
+        return value, None
+    return _unreadable(key, f"expected a JSON object or JSON string, found {type(value).__name__}")
+
+
+def _unreadable(key: str, reason: str) -> Tuple[None, str]:
+    log("warn", f"component data under {key} is unreadable: {reason}")
+    return None, reason
+
+
+def component_from_metadata(bv: Any, key: str = METADATA_KEY) -> Optional[Any]:
+    """The component data a view stores under ``key`` (None when absent or unreadable).
+
+    An unreadable value is logged at warn level; use
+    :func:`read_component_metadata` to tell it apart from absent data.
+    """
+    return read_component_metadata(bv, key)[0]
 
 
 def write_json(path: str, text: str) -> None:

@@ -247,3 +247,41 @@ def test_uppercase_wire_kind_tokens_match():
 def test_in_attribute_in_the_name_is_a_weak_wire_signal():
     tier, reasons = classify_source("[in] buffer")
     assert tier == TrustTier.WIRE_UNTRUSTED and "name" in reasons[0]
+
+
+@pytest.mark.parametrize("kind", ["[in] const wchar_t *", "[in, string] wchar_t *", "[in] wchar_t *",
+                                  "[in, string] const wchar_t *", "[in] const DWORD"])
+def test_in_attribute_survives_qualifier_stripping(kind):
+    tier, reasons = classify_source("x", kind=kind)
+    assert tier == TrustTier.WIRE_UNTRUSTED and "wire" in reasons[0]
+
+
+@pytest.mark.parametrize("kind", ["const DWORD", "const ULONG", "UCHAR const", "const HANDLE",
+                                  "volatile LONG", "const SIZE_T"])
+def test_qualifier_with_a_typedef_is_not_constant(kind):
+    assert classify_source("x", kind=kind)[0] != TrustTier.CONSTANT
+
+
+def test_bare_const_kind_stays_constant():
+    assert classify_source("x", kind="const")[0] == TrustTier.CONSTANT
+    assert classify_source("x", kind="constant")[0] == TrustTier.CONSTANT
+
+
+def test_previous_mode_is_not_a_wire_value():
+    assert classify_source("PreviousMode", kind="KPROCESSOR_MODE")[0] != TrustTier.WIRE_UNTRUSTED
+    assert classify_source("x", origin="KeGetPreviousMode()")[0] != TrustTier.WIRE_UNTRUSTED
+    # The user buffer, not the PreviousMode word, is the wire signal.
+    assert classify_source("x", origin="user buffer")[0] == TrustTier.WIRE_UNTRUSTED
+
+
+@pytest.mark.parametrize("origin", ["kernel-only, never reachable from user mode",
+                                    "not accessible from usermode", "unreachable from user-mode callers"])
+def test_negated_user_mode_is_not_wire(origin):
+    assert classify_source("x", origin=origin)[0] != TrustTier.WIRE_UNTRUSTED
+
+
+def test_negated_user_mode_keeps_other_wire_hints_and_clauses():
+    assert classify_source("x", origin="kernel-only, never reachable from user mode")[0] == TrustTier.LOCALLY_DERIVED
+    assert classify_source("x", origin="IOCTL buffer, never validated")[0] == TrustTier.WIRE_UNTRUSTED
+    assert classify_source("x", origin="buffer from user mode")[0] == TrustTier.WIRE_UNTRUSTED
+    assert classify_source("x", origin="not from the kernel; from user mode")[0] == TrustTier.WIRE_UNTRUSTED

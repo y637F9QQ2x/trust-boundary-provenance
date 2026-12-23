@@ -280,3 +280,23 @@ def test_work_budget_gives_a_partial_report_in_the_commands(tmp_path, monkeypatc
     assert written["truncated"] and written["handlers_analyzed"] < 5 and written["handlers_seen"] == 5
     assert any(level == "warn" and "work budget" in text for level, text, _log in binaryninja.LOG)
     assert "at least 5 handler(s) present" in binaryninja.MESSAGES[-1][1]
+
+
+def test_capped_report_detail_is_logged_at_warn(tmp_path, monkeypatch):
+    from trust_boundary_provenance.core import report as report_module
+
+    monkeypatch.setattr(report_module, "MAX_DETAIL_LINES_PER_HANDLER", 1)
+    binaryninja.UI_ENABLED = True
+    bv = binaryninja.BinaryView("target.dll")
+    binaryninja.queue_response("open", _write(tmp_path, COMPONENT))
+    result = plugin.cmd_analyze_file(bv)
+    assert any(level == "warn" and "report detail capped" in text for level, text, _log in binaryninja.LOG)
+    assert "more detail line(s) (see the JSON export)" in bv.reports[0][1]
+    assert result["rows"][0]["boundary_reads"]
+
+
+def test_uncapped_report_logs_no_cap_warning(tmp_path):
+    binaryninja.UI_ENABLED = True
+    binaryninja.queue_response("open", _write(tmp_path, COMPONENT))
+    plugin.cmd_analyze_file(binaryninja.BinaryView("target.dll"))
+    assert not any("report detail capped" in text for _level, text, _log in binaryninja.LOG)

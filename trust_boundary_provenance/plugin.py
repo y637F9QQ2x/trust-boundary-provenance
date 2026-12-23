@@ -25,7 +25,7 @@ from . import bn_adapter as adapter
 from .core import analyze_component
 from .core.errors import ParseError
 from .core.model import Report
-from .core.report import markdown_report, plaintext_report, report_to_dict
+from .core.report import markdown_report, omitted_detail_lines, plaintext_report, report_to_dict
 
 __all__ = ["COMMANDS", "MENU", "SETTINGS", "SETTINGS_GROUP", "Options", "register"]
 
@@ -192,6 +192,10 @@ def _report(bv: Any, component: Any, options: Options, progress: Optional[Progre
     summary = _summary(report)
     adapter.log("warn" if report.truncated else "info", summary)
     if options.show_report:
+        omitted = omitted_detail_lines(report, include_unexposed=options.include_unexposed)
+        if omitted:
+            adapter.log("warn", f"report detail capped: {omitted} detail line(s) left out of the report "
+                                "window; the JSON export keeps them all")
         adapter.show_report(bv, title,
                             markdown_report(report, title, include_unexposed=options.include_unexposed),
                             plaintext_report(report, title, include_unexposed=options.include_unexposed))

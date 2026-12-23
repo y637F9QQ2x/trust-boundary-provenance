@@ -156,7 +156,7 @@ def test_known_tier_flags_do_not_depend_on_the_option():
 def test_json_keys_are_unchanged():
     data = build_provenance_map(COMPONENT, limits=SMALL)
     assert set(data) == {"component", "binary", "handlers_seen", "handlers_analyzed", "truncated", "warnings",
-                         "exposure_counts", "tier_counts", "exposed_handlers", "rows"}
+                         "exposure_counts", "tier_counts", "exposed_handlers", "rows", "options"}
     assert set(data["rows"][0]) == {"name", "address", "exposure", "score", "is_exposed", "worst_tier", "sources",
                                     "boundary_reads", "revalidated_reads", "trusted_reads", "unresolved_sources",
                                     "reasons"}
@@ -233,3 +233,72 @@ def test_ties_rank_by_boundary_reads_then_known_tier_then_name():
     text = plaintext_report(report, "T")
     headers = [line.split(":")[0] for line in text.splitlines() if line[:1].islower() and ": " in line]
     assert headers == ["b", "e", "c", "a", "d"]
+
+
+def test_json_exports_the_unknown_option():
+    assert build_provenance_map(UNKNOWN_COMPONENT, limits=SMALL)["options"] == {"treat_unknown_as_untrusted": True}
+    data = build_provenance_map(UNKNOWN_COMPONENT, limits=SMALL, treat_unknown_as_untrusted=False)
+    assert data["options"] == {"treat_unknown_as_untrusted": False}
+    assert data["rows"][0]["sources"][0]["is_boundary"] is False
+    json.dumps(data)
+
+
+def test_plaintext_names_cannot_forge_lines():
+    report = analyze_component({"handlers": [
+        {"name": "H\nwarning: forged", "address": "0x1",
+         "sources": [{"name": "S\r\nwarning: forged2", "origin": "wire"}],
+         "reaches": [{"source": "S\r\nwarning: forged2", "operation": "op\nwarning: forged3",
+                      "guards": ["G\nwarning: forged4"]},
+                     {"source": "S\r\nwarning: forged2", "operation": "x"}]},
+    ]}, limits=SMALL)
+    text = plaintext_report(report, "T\nwarning: forged5", include_unexposed=True)
+    lines = text.splitlines()
+    assert not any(line.startswith("warning: forged") for line in lines)
+    assert lines[0] == "T warning: forged5"
+    assert any(line.startswith("H warning: forged 0x1: ") for line in lines)
+    assert any("S  warning: forged2" in line for line in lines)
+
+
+def _wide_row(name, reads):
+    from trust_boundary_provenance.core.model import BoundaryRead, OperationKind
+
+    edges = tuple(BoundaryRead("s", TrustTier.WIRE_UNTRUSTED, f"op{i}", OperationKind.OTHER, False)
+                  for i in range(reads))
+    return HandlerRow(name, "", Exposure.UNVALIDATED_WIRE, 90, boundary_reads=edges,
+                      worst_tier=TrustTier.WIRE_UNTRUSTED)
+
+
+def test_detail_lines_are_capped_per_handler():
+    from trust_boundary_provenance.core import report as report_module
+    from trust_boundary_provenance.core.report import omitted_detail_lines
+
+    cap = report_module.MAX_DETAIL_LINES_PER_HANDLER
+    report = Report(rows=(_wide_row("w", cap + 10),))
+    md = markdown_report(report, "T")
+    assert md.count("- Boundary read: ") == cap
+    assert f"- and 10 more detail line(s) (see the JSON export)" in md
+    text = plaintext_report(report, "T")
+    assert text.count("    - Boundary read: ") == cap
+    assert "    - and 10 more detail line(s) (see the JSON export)" in text
+    assert omitted_detail_lines(report) == 10
+    # The JSON keeps every read.
+    assert len(report_to_dict(report)["rows"][0]["boundary_reads"]) == cap + 10
+    # Under the cap nothing is noted.
+    small = Report(rows=(_wide_row("w", 3),))
+    assert omitted_detail_lines(small) == 0 and "more detail line" not in markdown_report(small, "T")
+
+
+def test_detail_lines_are_capped_per_report(monkeypatch):
+    from trust_boundary_provenance.core import report as report_module
+    from trust_boundary_provenance.core.report import omitted_detail_lines
+
+    monkeypatch.setattr(report_module, "MAX_DETAIL_LINES_PER_HANDLER", 4)
+    monkeypatch.setattr(report_module, "MAX_DETAIL_LINES_PER_REPORT", 6)
+    report = Report(rows=(_wide_row("a", 5), _wide_row("b", 5), _wide_row("c", 5)))
+    md = markdown_report(report, "T")
+    assert md.count("- Boundary read: ") == 6
+    assert md.count("more detail line(s)") == 3
+    assert "- and 3 more detail line(s)" in md and "- and 5 more detail line(s)" in md
+    assert omitted_detail_lines(report) == 1 + 3 + 5
+    text = plaintext_report(report, "T")
+    assert text.count("    - Boundary read: ") == 6

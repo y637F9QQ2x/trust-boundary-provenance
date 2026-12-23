@@ -15,7 +15,22 @@ from typing import Any, Dict, List
 from .model import DEFAULT_LIMITS, BoundaryRead, Exposure, HandlerRow, Limits, Report, SourceInfo, TrustTier
 from .reach import analyze_component
 
-__all__ = ["build_provenance_map", "markdown_report", "plaintext_report", "report_to_dict"]
+__all__ = [
+    "MAX_DETAIL_LINES_PER_HANDLER",
+    "MAX_DETAIL_LINES_PER_REPORT",
+    "build_provenance_map",
+    "markdown_report",
+    "omitted_detail_lines",
+    "plaintext_report",
+    "report_to_dict",
+]
+
+#: Detail lines rendered per handler in the human-readable reports. The JSON
+#: export (:func:`report_to_dict`) always keeps every source and read.
+MAX_DETAIL_LINES_PER_HANDLER = 64
+
+#: Detail lines rendered per human-readable report, over all handlers.
+MAX_DETAIL_LINES_PER_REPORT = 20_000
 
 _EXPOSURE_LABEL = MappingProxyType({
     Exposure.UNVALIDATED_WIRE: "UNVALIDATED WIRE",
@@ -101,6 +116,7 @@ def report_to_dict(report: Report) -> Dict[str, Any]:
         "exposed_handlers": [row.name or row.address or str(index)
                              for index, row in enumerate(report.rows) if row.is_exposed],
         "rows": rows,
+        "options": {"treat_unknown_as_untrusted": report.treat_unknown_as_untrusted},
     }
 
 
@@ -117,8 +133,13 @@ def build_provenance_map(component: Any, *, limits: Limits = DEFAULT_LIMITS,
     return report_to_dict(report)
 
 
+def _one_line(text: str) -> str:
+    """``text`` with CR and LF folded to spaces, so a name cannot start a new report line."""
+    return text.replace("\n", " ").replace("\r", " ")
+
+
 def _escape(text: str) -> str:
-    return text.replace("|", "\\|").replace("\n", " ").replace("\r", " ")
+    return _one_line(text.replace("|", "\\|"))
 
 
 def _settings_line(report: Report) -> str:
@@ -145,6 +166,33 @@ def _detail_lines(row: HandlerRow) -> List[str]:
     lines.extend(f"Unresolved source: {name}" for name in row.unresolved_sources)
     lines.extend(f"Reason: {reason}" for reason in row.reasons)
     return lines
+
+
+def _capped_details(rows: List[HandlerRow]) -> "tuple":
+    """Per-row detail lines under the per-handler and per-report caps, and the omitted count.
+
+    A capped row ends with an ``and N more ... (see the JSON export)`` line, so
+    no omission is silent.
+    """
+    budget = MAX_DETAIL_LINES_PER_REPORT
+    capped: List[List[str]] = []
+    omitted = 0
+    for row in rows:
+        lines = _detail_lines(row)
+        keep = max(0, min(len(lines), MAX_DETAIL_LINES_PER_HANDLER, budget))
+        budget -= keep
+        dropped = len(lines) - keep
+        kept = lines[:keep]
+        if dropped:
+            omitted += dropped
+            kept.append(f"and {dropped} more detail line(s) (see the JSON export)")
+        capped.append(kept)
+    return capped, omitted
+
+
+def omitted_detail_lines(report: Report, *, include_unexposed: bool = False) -> int:
+    """How many detail lines the human-readable reports leave out under the caps (0 when none)."""
+    return _capped_details(_ordered(report, include_unexposed))[1]
 
 
 def markdown_report(report: Report, title: str, *, include_unexposed: bool = False) -> str:
@@ -183,30 +231,32 @@ def markdown_report(report: Report, title: str, *, include_unexposed: bool = Fal
         )
     lines.append("")
     lines.append("## Handler details")
-    for row in shown:
+    details, _ = _capped_details(shown)
+    for row, row_lines in zip(shown, details):
         lines.append("")
         heading = _escape(row.name or "(unnamed)")
         if row.address:
             heading += f" ({row.address})"
         lines.append(f"### {heading}")
         lines.append("")
-        lines.extend(f"- {_escape(line)}" for line in _detail_lines(row))
+        lines.extend(f"- {_escape(line)}" for line in row_lines)
     return "\n".join(lines) + "\n"
 
 
 def plaintext_report(report: Report, title: str, *, include_unexposed: bool = False) -> str:
     """A plain-text rendering of the rows (shown beside the Markdown in the UI)."""
-    lines: List[str] = [title, "", _settings_line(report), ""]
+    lines: List[str] = [_one_line(title), "", _settings_line(report), ""]
     shown = _ordered(report, include_unexposed)
     if not shown:
         lines.append("No handlers with an unrevalidated boundary read.")
-    for row in shown:
-        header = f"{row.name or '(unnamed)'} {row.address}".rstrip()
+    details, _ = _capped_details(shown)
+    for row, row_lines in zip(shown, details):
+        header = _one_line(f"{row.name or '(unnamed)'} {row.address}".rstrip())
         lines.append(f"{header}: {_EXPOSURE_LABEL[row.exposure]} (score {row.score}, worst {row.worst_tier.value})")
-        for line in _detail_lines(row):
-            lines.append(f"    - {line}")
+        for line in row_lines:
+            lines.append(f"    - {_one_line(line)}")
     for warning in report.warnings:
-        lines.append(f"warning: {warning}")
+        lines.append(f"warning: {_one_line(warning)}")
     return "\n".join(lines) + "\n"
 
 

@@ -27,7 +27,7 @@ import re
 from types import MappingProxyType
 from typing import Tuple
 
-from .coerce import fold_text
+from .coerce import LINE_BREAK_CHARS, fold_text
 from .model import TrustTier
 
 __all__ = [
@@ -160,8 +160,7 @@ _USER_MODE_HINTS = frozenset({"user mode", "usermode"})
 #:
 #: One reachability word set serves both branches: whatever word may follow
 #: "not" in "not reachable from user mode" may also follow "user mode" in
-#: "not user mode reachable" (also hyphenated, "not user-mode-reachable", or
-#: after an "-ly" adverb, "not user mode directly reachable").
+#: "not user mode reachable" (also hyphenated, "not user-mode-reachable").
 _USER_MODE_REACH_WORDS = (
     "reachable", "accessible", "callable", "exposed", "available", "visible", "writable", "controllable",
 )
@@ -170,19 +169,42 @@ _USER_MODE_ACCESS_NOUNS = _USER_MODE_REACH_WORDS + (
     "process", "processes", "thread", "threads", "application", "applications", "app", "apps",
     "program", "programs", "component", "components",
 )
+#: One bounded adverb list serves both branches the same way: "never directly
+#: reachable from user mode" and "not user mode directly reachable", also as a
+#: short pair ("not directly or indirectly reachable from user mode"). Only
+#: these words fit the slot: an ordinary word ending in "ly" ("early") is not
+#: an adverb of reachability, so "no user mode early input check" stays wire.
+_USER_MODE_ADVERBS = ("directly", "indirectly", "externally", "remotely", "publicly", "locally", "ever")
+_ADVERB = "(?:" + "|".join(_USER_MODE_ADVERBS) + ")"
+_ADVERB_SLOT = r"(?:" + _ADVERB + r"(?:[\s_-]+(?:or|and)[\s_-]+" + _ADVERB + r")?[\s_-]+)?"
+#: Horizontal whitespace: any whitespace except the shared line breaks
+#: (:data:`.coerce.LINE_BREAK_CHARS`, the same set the plain-text report folds).
+_HSPACE = r"[^\S" + LINE_BREAK_CHARS + r"]"
+#: A parallel mode term joined to "user mode" ("user-mode/kernel-mode",
+#: "user mode / kernel mode", "user-mode/kernel-mode/hypervisor-mode"): the
+#: whole compound is one modifier, read as a unit before the phrase end test.
+_MODE_TERM = r"\w+[ _-]?mode\b"
+_MODE_COMPOUND = r"(?:(?:" + _HSPACE + r"*/" + _HSPACE + r"*|[_-])" + _MODE_TERM + r")*"
 #: The end of the "user mode" phrase, defined by what it is NOT rather than by
-#: a list of break characters: the end of the text, a line break, or any
-#: punctuation other than a word-joining hyphen or an apostrophe ("(", "/",
-#: " - ", "|", ",", ...). A hyphen or apostrophe that joins the next word
-#: ("user mode-probe", "user mode's probe") does not end the phrase.
-_USER_MODE_PHRASE_END = r"[^\S\n]*(?:$|\n|[^\w\s'\u2019-]|-(?!\w))"
+#: a list of break characters: the end of the text, any shared line break, or
+#: any punctuation other than a word-joining hyphen or an apostrophe ("/", "(",
+#: " - ", "|", ",", ...). Exceptions, where the punctuation joins rather than
+#: ends: a hyphen or apostrophe before the next word ("user mode-probe", "user
+#: mode's probe"), a "/" before a parallel mode term ("user-mode/kernel-mode
+#: probe"), and a "(" that opens one parenthesized word followed by more text
+#: ("user mode (probe) on buffer"), where the negation still governs that word.
+_USER_MODE_PHRASE_END = (
+    _HSPACE + r"*(?:$|[" + LINE_BREAK_CHARS + r"]"
+    r"|/(?!" + _HSPACE + r"*" + _MODE_TERM + r")"
+    r"|\((?!" + _HSPACE + r"*\w+" + _HSPACE + r"*\)" + _HSPACE + r"*\w)"
+    r"|[^\w\s'\u2019/(-]|-(?!\w))")
 _REACH_PATTERN = "|".join(_USER_MODE_REACH_WORDS)
 _NEGATED_USER_MODE = re.compile(
-    r"\b(?:(?:not|never)\s+(?:[a-z]+\s+)?(?:" + _REACH_PATTERN + r")"
+    r"\b(?:(?:not|never)\s+" + _ADVERB_SLOT + r"(?:" + _REACH_PATTERN + r")"
     r"|unreachable|inaccessible|uncallable)\s+(?:from|by|to|via|in)\s+(?:(?:the|any)\s+)?user[ _-]?mode"
     r"|\b(?:not|never|no|without)\s+(?:from|by|via|in)\s+(?:(?:the|any)\s+)?user[ _-]?mode"
-    r"|\b(?:not|never|no|without)\s+(?:(?:the|any)\s+)?user[ _-]?mode"
-    r"(?=" + _USER_MODE_PHRASE_END + r"|[\s_-]*(?:[a-z]+ly[\s_-]+)?(?:"
+    r"|\b(?:not|never|no|without)\s+(?:(?:the|any)\s+)?user[ _-]?mode" + _MODE_COMPOUND
+    + r"(?=" + _USER_MODE_PHRASE_END + r"|[\s_-]*" + _ADVERB_SLOT + r"(?:"
     + "|".join(_USER_MODE_ACCESS_NOUNS) + r")\b)")
 
 

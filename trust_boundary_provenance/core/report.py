@@ -12,6 +12,7 @@ from __future__ import annotations
 from types import MappingProxyType
 from typing import Any, Dict, List
 
+from .coerce import LINE_BREAK_CHARS
 from .model import DEFAULT_LIMITS, BoundaryRead, Exposure, HandlerRow, Limits, Report, SourceInfo, TrustTier
 from .reach import analyze_component
 
@@ -133,9 +134,9 @@ def build_provenance_map(component: Any, *, limits: Limits = DEFAULT_LIMITS,
     return report_to_dict(report)
 
 
-#: Every character ``str.splitlines`` treats as a line boundary (CR, LF, VT, FF,
-#: FS, GS, RS, NEL, LINE SEPARATOR, PARAGRAPH SEPARATOR), mapped to a space.
-_LINE_BREAKS = MappingProxyType(dict.fromkeys(map(ord, "\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"), " "))
+#: Every character ``str.splitlines`` treats as a line boundary (the shared
+#: :data:`.coerce.LINE_BREAK_CHARS`), mapped to a space.
+_LINE_BREAKS = MappingProxyType(dict.fromkeys(map(ord, LINE_BREAK_CHARS), " "))
 
 
 def _one_line(text: str) -> str:

@@ -372,6 +372,105 @@ def test_every_reachability_word_and_break_is_shared_by_both_negation_forms():
         assert classify_source("x", origin=origin)[0] == TrustTier.WIRE_UNTRUSTED, origin
 
 
+#: Every code point ``str.splitlines`` breaks a line at, derived independently of the plugin's constant.
+_SPLITLINES_BREAKS = frozenset(chr(code) for code in range(0x110000)
+                               if len(("a" + chr(code) + "b").splitlines()) == 2)
+
+
+def test_one_shared_line_break_set_is_every_splitlines_boundary():
+    # One set, complete by construction: it equals every splitlines boundary, and the
+    # plain-text report folds exactly the same characters the phrase-end rule stops at.
+    from trust_boundary_provenance.core import coerce, report
+    assert frozenset(coerce.LINE_BREAK_CHARS) == _SPLITLINES_BREAKS
+    assert frozenset(map(chr, report._LINE_BREAKS)) == _SPLITLINES_BREAKS
+
+
+@pytest.mark.parametrize("brk", sorted(_SPLITLINES_BREAKS) + ["\r\n", " \u2028 ", "\t\x85"])
+def test_bare_negation_before_every_line_break_is_not_wire(brk):
+    # Round 5: only "\n" ended the phrase; CR, VT, FF, FS-RS, NEL, LS and PS were eaten as spaces.
+    assert classify_source("x", origin=f"not user mode{brk}kernel")[0] == TrustTier.LOCALLY_DERIVED
+    assert classify_source("x", origin=f"no user-mode{brk}kernel thread")[0] == TrustTier.LOCALLY_DERIVED
+
+
+@pytest.mark.parametrize("origin", ["buffer with no user-mode/kernel-mode probe",
+                                    "no user-mode/kernel-mode/hypervisor-mode probe",
+                                    "no user mode / kernel mode probe", "no user_mode/kernel_mode probe",
+                                    "without usermode/kernelmode validation", "no user-mode-kernel-mode probe",
+                                    "no user mode (probe) on buffer"])
+def test_parallel_mode_compound_keeps_user_mode_wire(origin):
+    # "user-mode/kernel-mode" is one modifier: the negation governs the following noun.
+    assert classify_source("x", origin=origin)[0] == TrustTier.WIRE_UNTRUSTED
+
+
+@pytest.mark.parametrize("origin", ["not user-mode/kernel-mode reachable",
+                                    "no user-mode/kernel-mode/hypervisor-mode access",
+                                    "never user mode / kernel mode callers"])
+def test_parallel_mode_compound_governed_by_the_negation_is_not_wire(origin):
+    assert classify_source("x", origin=origin)[0] != TrustTier.WIRE_UNTRUSTED
+
+
+def test_slash_before_a_non_mode_word_still_ends_the_phrase():
+    # The round-4 pin: "/" before an ordinary word is still a phrase end.
+    for origin in ("no user mode/kernel", "not user mode / kernel only", "not user mode/ kernel"):
+        assert classify_source("x", origin=origin)[0] == TrustTier.LOCALLY_DERIVED, origin
+
+
+@pytest.mark.parametrize("origin", ["no user mode early input check", "no user mode early or late input check",
+                                    "not user mode friendly reachable", "not early reachable from user mode",
+                                    "not user mode early or directly reachable",
+                                    "never user mode ever-so validated"])
+def test_adverb_slot_accepts_only_the_shared_adverb_list(origin):
+    # Round 5: any word ending in "ly" filled the slot ("early input" read as an actor noun).
+    assert classify_source("x", origin=origin)[0] == TrustTier.WIRE_UNTRUSTED
+
+
+def test_every_shared_adverb_and_adverb_pair_serves_both_negation_forms():
+    from trust_boundary_provenance.core import sources
+    adverbs = sources._USER_MODE_ADVERBS
+    assert set(adverbs) >= {"directly", "indirectly", "externally", "remotely", "publicly", "locally", "ever"}
+    slots = list(adverbs) + [f"{first} or {second}" for first in adverbs for second in adverbs]
+    slots += ["directly and indirectly", "directly-or-indirectly"]
+    for slot in slots:
+        for origin in (f"not {slot} reachable from user mode", f"not user mode {slot} reachable",
+                       f"never user-mode {slot} callable"):
+            # The whole negated phrase, adverbs included, is cancelled in both forms.
+            assert "user" not in sources._NEGATED_USER_MODE.sub(" ", origin), origin
+            if "remote" not in slot:  # "remotely" carries the separate "remote" wire hint
+                assert classify_source("x", origin=origin)[0] != TrustTier.WIRE_UNTRUSTED, origin
+
+
+def test_every_prior_round_case_still_holds():
+    # Round 1.
+    for origin in ("kernel-only, never reachable from user mode", "not accessible from usermode",
+                   "unreachable from user-mode callers"):
+        assert classify_source("x", origin=origin)[0] != TrustTier.WIRE_UNTRUSTED, origin
+    assert classify_source("x", origin="IOCTL buffer, never validated")[0] == TrustTier.WIRE_UNTRUSTED
+    assert classify_source("x", origin="kernel-only, never reachable from user mode")[0] == TrustTier.LOCALLY_DERIVED
+    # Round 2: keep-wire and drop-wire.
+    for origin in ("not probed, user mode pointer", "no length check on buffer from user mode",
+                   "never validated user mode buffer", "without a probe, usermode address"):
+        assert classify_source("x", origin=origin)[0] == TrustTier.WIRE_UNTRUSTED, origin
+    assert classify_source("x", kind="user mode pointer", origin="not validated")[0] == TrustTier.WIRE_UNTRUSTED
+    for origin in ("not from user mode", "never directly reachable from user mode", "no user mode access",
+                   "not callable by any user-mode caller", "never user mode"):
+        assert classify_source("x", origin=origin)[0] == TrustTier.UNKNOWN, origin
+    # Round 3: keep-wire and drop-wire.
+    for origin in ("pointer without user mode probe", "no user-mode probe on this pointer", "not user mode validated",
+                   "never user mode checked", "without user mode validation"):
+        assert classify_source("x", origin=origin)[0] == TrustTier.WIRE_UNTRUSTED, origin
+    assert classify_source("x", origin="not user mode, kernel thread")[0] == TrustTier.LOCALLY_DERIVED
+    # Round 4: drop-wire (reach words, every clause break) and keep-wire.
+    for origin in ("not user mode reachable", "not user-mode-accessible", "not user mode directly reachable",
+                   "never user-mode directly-callable"):
+        assert classify_source("x", origin=origin)[0] == TrustTier.UNKNOWN, origin
+    for origin in ("not user mode (kernel only)", "not user mode - kernel only", "not user mode\nkernel",
+                   "no user mode/kernel", "not user mode\r\nkernel", "not user mode | kernel",
+                   "not user mode -- kernel only", "not user mode [kernel]"):
+        assert classify_source("x", origin=origin)[0] == TrustTier.LOCALLY_DERIVED, origin
+    for origin in ("no user mode's probe", "no user mode-probe", "not user mode directly validated"):
+        assert classify_source("x", origin=origin)[0] == TrustTier.WIRE_UNTRUSTED, origin
+
+
 def test_negated_user_mode_keeps_other_wire_hints_and_clauses():
     assert classify_source("x", origin="kernel-only, never reachable from user mode")[0] == TrustTier.LOCALLY_DERIVED
     assert classify_source("x", origin="IOCTL buffer, never validated")[0] == TrustTier.WIRE_UNTRUSTED

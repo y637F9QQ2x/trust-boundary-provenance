@@ -30,7 +30,13 @@ from typing import Any, Optional
 
 from .errors import ParseError
 
-__all__ = ["bounded_text", "fold_text", "opt_int"]
+__all__ = ["LINE_BREAK_CHARS", "bounded_text", "fold_text", "opt_int"]
+
+#: Every character ``str.splitlines`` treats as a line boundary (LF, CR, VT, FF,
+#: FS, GS, RS, NEL, LINE SEPARATOR, PARAGRAPH SEPARATOR). The single shared set:
+#: the plain-text report folds exactly these to a space, and the negated
+#: user-mode test ends a phrase at exactly these, so the two can never disagree.
+LINE_BREAK_CHARS = "\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
 
 #: Default text bound for the total folders (matches ``Limits.max_name_len``).
 DEFAULT_MAX_LEN = 4096

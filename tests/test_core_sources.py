@@ -633,11 +633,17 @@ def test_a_compound_never_takes_in_a_second_user_mode_phrase(origin):
 def test_a_determiner_is_not_a_mode_term_head():
     from trust_boundary_provenance.core import sources
     for det in sources._MODE_DETERMINERS:
-        # A determiner-led mode phrase neither joins the compound (so the negation does not
-        # reach the access noun behind it) nor ends the phrase: the hint stays, toward wire.
-        for joiner in (" / ", " & ", "-"):
+        # A determiner-led mode phrase never joins the compound (so the negation does not
+        # reach the access noun behind it). After " / " or a word-joining "-" it does not end
+        # the phrase either: the hint stays, toward wire.
+        for joiner in (" / ", "-"):
             origin = f"not user mode{joiner}{det} mode access"
             assert classify_source("x", origin=origin)[0] == TrustTier.WIRE_UNTRUSTED, origin
+        # Round 8 correction: after any other connective (" & " here) it ends the phrase, as
+        # in round 5, so the negated "user mode" is cancelled and the strict value is UNKNOWN
+        # (round 5 gives UNKNOWN for this string with every determiner).
+        origin = f"not user mode & {det} mode access"
+        assert classify_source("x", origin=origin)[0] == TrustTier.UNKNOWN, origin
         origin = f"not user mode; {det} mode switch follows"
         assert classify_source("x", origin=origin)[0] == TrustTier.UNKNOWN, origin
     # A real mode word still joins and the negation governs the access noun behind it.
@@ -649,6 +655,119 @@ def test_hostile_terminator_chains_classify():
     cases = (("not user mode" + ", kernel mode" * 300 + ", user mode code", TrustTier.WIRE_UNTRUSTED),
              ("not user mode" + ". " * 1500 + "user mode code", TrustTier.WIRE_UNTRUSTED),
              ("no user-mode" + " & kernel-mode" * 250 + "; kernel mode only", TrustTier.LOCALLY_DERIVED))
+    for origin, tier in cases:
+        assert len(origin) < coerce.DEFAULT_MAX_LEN
+        assert classify_source("x", origin=origin)[0] == tier, origin[:40]
+
+
+# Round 8: a bracket group whose body holds a user-mode hint is not an aside (deleting it
+# with the negation dropped a positive user-mode phrase), a mode word that holds a user-mode
+# hint never joins the compound, and a determiner-led mode phrase after any connective other
+# than a single "/" ends the phrase, as in round 5.
+_ROUND8_BRACKET_WIRE = ("no user mode (but user mode code can write it) access",
+                        "no user mode (but user-mode writable) access",
+                        "not user mode (it is user mode controllable) input",
+                        "no user mode (user mode input) access",
+                        "no user mode [but user mode code can write it] access",
+                        "no user mode {user-mode input} access",
+                        "not user mode [usermode caller] thread",
+                        "never user_mode {it is user_mode writable} code")
+
+
+@pytest.mark.parametrize("origin", _ROUND8_BRACKET_WIRE)
+def test_a_bracket_group_holding_a_user_mode_phrase_is_not_an_aside(origin):
+    assert classify_source("x", origin=origin)[0] == TrustTier.WIRE_UNTRUSTED
+
+
+@pytest.mark.parametrize("origin", ["no user mode (kernel) (but user mode code can write it) access",
+                                    "not user mode [x] (user mode input) thread",
+                                    "no user-mode & kernel-mode (or hypervisor mode) {user mode caller} access",
+                                    "never usermode (see below) [but usermode writes it] code",
+                                    "no user mode (kernel) (x) (user  mode input) access"])
+def test_a_user_mode_bracket_after_another_aside_is_not_an_aside(origin):
+    # The first group is a plain aside and joins; the second holds a user-mode hint, so its
+    # opening bracket ends the negated phrase and the hint inside it stays.
+    assert classify_source("x", origin=origin)[0] == TrustTier.WIRE_UNTRUSTED
+
+
+@pytest.mark.parametrize("origin, tier", [
+    ("not user mode (kernel) thread", TrustTier.LOCALLY_DERIVED),
+    ("not user mode (kernel only) code", TrustTier.LOCALLY_DERIVED),
+    ("not user mode [kernel]", TrustTier.LOCALLY_DERIVED),
+    ("not user mode (or kernel mode)", TrustTier.LOCALLY_DERIVED),
+    ("no user mode (or kernel mode) callers", TrustTier.LOCALLY_DERIVED),
+    ("no user mode (or kernel mode) probe", TrustTier.WIRE_UNTRUSTED),
+    ("no user mode {kernel} probe", TrustTier.WIRE_UNTRUSTED),
+    ("no user mode (x) access", TrustTier.UNKNOWN),
+    ("not user mode (superuser) thread", TrustTier.UNKNOWN),
+])
+def test_a_plain_bracket_aside_keeps_its_round_seven_tier(origin, tier):
+    assert classify_source("x", origin=origin)[0] == tier
+
+
+@pytest.mark.parametrize("origin", ["never user_mode - kernelusermode", "without user mode - accessusermode",
+                                    "not user mode & kernel_user_mode probe", "no user mode | xusermode",
+                                    "not user mode + kernel_user mode access"])
+def test_a_mode_word_holding_a_user_mode_hint_never_joins_the_compound(origin):
+    assert classify_source("x", origin=origin)[0] == TrustTier.WIRE_UNTRUSTED
+
+
+@pytest.mark.parametrize("origin, tier", [
+    ("not user mode - the mode", TrustTier.UNKNOWN),
+    ("no user mode - the mode", TrustTier.UNKNOWN),
+    ("kernel thread, not user mode - the mode; probe", TrustTier.LOCALLY_DERIVED),
+    ("not user mode - the mode is kernel only", TrustTier.LOCALLY_DERIVED),
+])
+def test_a_determiner_mode_after_a_connective_ends_the_phrase(origin, tier):
+    assert classify_source("x", origin=origin)[0] == tier
+
+
+def test_a_determiner_mode_after_every_non_slash_connective_ends_the_phrase():
+    import string
+    from trust_boundary_provenance.core import sources
+    brackets = "".join(open_ + close for open_, close in sources._BRACKET_PAIRS)
+    connectives = [char for char in string.punctuation
+                   if char not in brackets and char not in sources._TERMINATOR_CHARS and char not in "/'_"]
+    connectives += ["\u2013", "\u2014", "\u00b7", "--", "&&", "/+/", "+/", "//"]
+    for conn in connectives:
+        # A hyphen glued to the next word joins words, so it is tested spaced only.
+        spacings = ((" ", " "),) if conn == "-" else (("", ""), (" ", " "), ("", " "))
+        for left, right in spacings:
+            sep = f"{left}{conn}{right}"
+            for det in sources._MODE_DETERMINERS:
+                for origin, tier in ((f"not user mode{sep}{det} mode", TrustTier.UNKNOWN),
+                                     (f"not user mode{sep}{det} mode access", TrustTier.UNKNOWN),
+                                     (f"kernel thread, not user mode{sep}{det} mode; probe",
+                                      TrustTier.LOCALLY_DERIVED)):
+                    assert classify_source("x", origin=origin)[0] == tier, repr(origin)
+            # A positive user-mode phrase after the determiner phrase still counts.
+            origin = f"not user mode{sep}the mode, user mode code writes it"
+            assert classify_source("x", origin=origin)[0] == TrustTier.WIRE_UNTRUSTED, repr(origin)
+
+
+def test_the_slash_and_round_six_seven_cases_are_unchanged():
+    for origin in ("not user mode / the mode probe", "not user mode / the mode access",
+                   "not user mode/the mode probe", "buffer with no user-mode & kernel-mode probe",
+                   "no user-mode + kernel-mode probe", "no user-mode | kernel-mode probe",
+                   "no user-mode \\ kernel-mode probe", "no user-mode / kernel-mode probe",
+                   "no user-mode/kernel-mode/hypervisor-mode probe", "no user mode (or kernel mode) probe",
+                   "not user mode. User mode code can write it", "not user mode, user mode caller writes it",
+                   "not user mode - user mode code writes it"):
+        assert classify_source("x", origin=origin)[0] == TrustTier.WIRE_UNTRUSTED, origin
+    for origin in ("not user-mode & kernel-mode reachable", "no user-mode/kernel-mode/hypervisor-mode access",
+                   "not user mode; the mode switch follows", "no user mode. Kernel mode handles it"):
+        assert classify_source("x", origin=origin)[0] != TrustTier.WIRE_UNTRUSTED, origin
+
+
+def test_hostile_user_mode_bracket_chains_classify():
+    # Functional only (no clock), each under the 4096-character field cap.
+    from trust_boundary_provenance.core import coerce
+    cases = (("no user mode (" + "user " * 700 + ") access", TrustTier.UNKNOWN),
+             ("no user mode (user" + " " * 3000 + "mode) access", TrustTier.WIRE_UNTRUSTED),
+             ("no user mode " + "(x) " * 900 + "(user mode input) access", TrustTier.WIRE_UNTRUSTED),
+             ("no user mode " + "(x) " * 900 + "access", TrustTier.UNKNOWN),
+             ("not user mode " + "- the mode " * 300, TrustTier.UNKNOWN),
+             ("not user mode & kernel" + "x" * 3000 + "usermode probe", TrustTier.WIRE_UNTRUSTED))
     for origin, tier in cases:
         assert len(origin) < coerce.DEFAULT_MAX_LEN
         assert classify_source("x", origin=origin)[0] == tier, origin[:40]

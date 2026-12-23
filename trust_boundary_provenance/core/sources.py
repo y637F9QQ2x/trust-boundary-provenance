@@ -180,24 +180,41 @@ _ADVERB_SLOT = r"(?:" + _ADVERB + r"(?:[\s_-]+(?:or|and)[\s_-]+" + _ADVERB + r")
 #: Horizontal whitespace: any whitespace except the shared line breaks
 #: (:data:`.coerce.LINE_BREAK_CHARS`, the same set the plain-text report folds).
 _HSPACE = r"[^\S" + LINE_BREAK_CHARS + r"]"
-#: A parallel mode term joined to "user mode" ("user-mode/kernel-mode",
-#: "user mode / kernel mode", "user-mode/kernel-mode/hypervisor-mode"): the
-#: whole compound is one modifier, read as a unit before the phrase end test.
+#: A parallel mode term ("kernel mode", "kernel-mode", "kernelmode").
 _MODE_TERM = r"\w+[ _-]?mode\b"
-_MODE_COMPOUND = r"(?:(?:" + _HSPACE + r"*/" + _HSPACE + r"*|[_-])" + _MODE_TERM + r")*"
+#: One bracketed group on one line ("(or kernel mode)", "[kernel]", "{probe}"),
+#: for every bracket pair. A group is an aside: it never ends the phrase by
+#: itself, the text after it decides.
+_BRACKET_PAIRS = (("(", ")"), ("[", "]"), ("{", "}"))
+_BRACKET_GROUP = "(?:" + "|".join(
+    re.escape(open_) + r"[^" + re.escape(open_ + close) + LINE_BREAK_CHARS + r"]*" + re.escape(close)
+    for open_, close in _BRACKET_PAIRS) + ")"
+_OPEN_BRACKETS = "".join(re.escape(open_) for open_, _close in _BRACKET_PAIRS)
+#: A joiner: ANY run of punctuation (no letter, digit, space or bracket), so
+#: "/", "&", "+", "|", "\\", an en-dash, "--" and every other spelling join
+#: alike. Defined by exclusion, not by a list.
+_JOIN_CHAR = r"[^\w\s" + "".join(re.escape(open_ + close) for open_, close in _BRACKET_PAIRS) + r"]"
+_JOINER = _HSPACE + r"*" + _JOIN_CHAR + r"+" + _HSPACE + r"*"
+#: A parallel mode compound after "user mode" ("user-mode/kernel-mode",
+#: "user mode & kernel mode", "user-mode/kernel-mode/hypervisor-mode",
+#: "user mode (or kernel mode)"): any joiner (or an underscore) before a mode
+#: term, and any bracketed group, are consumed as one modifier, read as a unit
+#: before the phrase end test.
+_MODE_COMPOUND = (r"(?:(?:" + _JOINER + r"|_)" + _MODE_TERM
+                  + r"|" + _HSPACE + r"*" + _BRACKET_GROUP + r")*")
 #: The end of the "user mode" phrase, defined by what it is NOT rather than by
-#: a list of break characters: the end of the text, any shared line break, or
-#: any punctuation other than a word-joining hyphen or an apostrophe ("/", "(",
-#: " - ", "|", ",", ...). Exceptions, where the punctuation joins rather than
-#: ends: a hyphen or apostrophe before the next word ("user mode-probe", "user
-#: mode's probe"), a "/" before a parallel mode term ("user-mode/kernel-mode
-#: probe"), and a "(" that opens one parenthesized word followed by more text
-#: ("user mode (probe) on buffer"), where the negation still governs that word.
+#: a list of break characters: the end of the text, any shared line break, an
+#: opening bracket with no closing partner on the line, or any punctuation
+#: other than a word-joining hyphen or an apostrophe ("/", " - ", "|", ",",
+#: ")", ...). The one exception is the same joiner rule the compound uses: a
+#: punctuation run before a parallel mode term joins rather than ends, so
+#: backtracking cannot split a compound. A closed bracketed group is never an
+#: end by itself (the compound skips it and the text after it decides).
 _USER_MODE_PHRASE_END = (
     _HSPACE + r"*(?:$|[" + LINE_BREAK_CHARS + r"]"
-    r"|/(?!" + _HSPACE + r"*" + _MODE_TERM + r")"
-    r"|\((?!" + _HSPACE + r"*\w+" + _HSPACE + r"*\)" + _HSPACE + r"*\w)"
-    r"|[^\w\s'\u2019/(-]|-(?!\w))")
+    r"|(?!" + _BRACKET_GROUP + r")[" + _OPEN_BRACKETS + r"]"
+    r"|(?!" + _JOIN_CHAR + r"+" + _HSPACE + r"*" + _MODE_TERM + r")"
+    r"(?:[^\w\s'\u2019" + _OPEN_BRACKETS + r"-]|-(?!\w)))")
 _REACH_PATTERN = "|".join(_USER_MODE_REACH_WORDS)
 _NEGATED_USER_MODE = re.compile(
     r"\b(?:(?:not|never)\s+" + _ADVERB_SLOT + r"(?:" + _REACH_PATTERN + r")"

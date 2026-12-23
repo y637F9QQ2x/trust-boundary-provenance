@@ -157,18 +157,33 @@ _USER_MODE_HINTS = frozenset({"user mode", "usermode"})
 #: clause break) or names who or what is excluded (an access, caller or code
 #: noun): in "without user mode probe" or "not user mode validated" the
 #: negation governs the following word, so the user-mode hint stays.
-_USER_MODE_ACCESS_NOUNS = (
-    "access", "accessible", "caller", "callers", "code", "input", "inputs", "client", "clients",
+#:
+#: One reachability word set serves both branches: whatever word may follow
+#: "not" in "not reachable from user mode" may also follow "user mode" in
+#: "not user mode reachable" (also hyphenated, "not user-mode-reachable", or
+#: after an "-ly" adverb, "not user mode directly reachable").
+_USER_MODE_REACH_WORDS = (
+    "reachable", "accessible", "callable", "exposed", "available", "visible", "writable", "controllable",
+)
+_USER_MODE_ACCESS_NOUNS = _USER_MODE_REACH_WORDS + (
+    "access", "caller", "callers", "code", "input", "inputs", "client", "clients",
     "process", "processes", "thread", "threads", "application", "applications", "app", "apps",
     "program", "programs", "component", "components",
 )
+#: The end of the "user mode" phrase, defined by what it is NOT rather than by
+#: a list of break characters: the end of the text, a line break, or any
+#: punctuation other than a word-joining hyphen or an apostrophe ("(", "/",
+#: " - ", "|", ",", ...). A hyphen or apostrophe that joins the next word
+#: ("user mode-probe", "user mode's probe") does not end the phrase.
+_USER_MODE_PHRASE_END = r"[^\S\n]*(?:$|\n|[^\w\s'\u2019-]|-(?!\w))"
+_REACH_PATTERN = "|".join(_USER_MODE_REACH_WORDS)
 _NEGATED_USER_MODE = re.compile(
-    r"\b(?:(?:not|never)\s+(?:[a-z]+\s+)?"
-    r"(?:reachable|accessible|callable|exposed|available|visible|writable|controllable)"
+    r"\b(?:(?:not|never)\s+(?:[a-z]+\s+)?(?:" + _REACH_PATTERN + r")"
     r"|unreachable|inaccessible|uncallable)\s+(?:from|by|to|via|in)\s+(?:(?:the|any)\s+)?user[ _-]?mode"
     r"|\b(?:not|never|no|without)\s+(?:from|by|via|in)\s+(?:(?:the|any)\s+)?user[ _-]?mode"
     r"|\b(?:not|never|no|without)\s+(?:(?:the|any)\s+)?user[ _-]?mode"
-    r"(?=\s*(?:$|[,;:.!?)\]]|(?:" + "|".join(_USER_MODE_ACCESS_NOUNS) + r")\b))")
+    r"(?=" + _USER_MODE_PHRASE_END + r"|[\s_-]*(?:[a-z]+ly[\s_-]+)?(?:"
+    + "|".join(_USER_MODE_ACCESS_NOUNS) + r")\b)")
 
 
 def _tokens(text: str) -> str:

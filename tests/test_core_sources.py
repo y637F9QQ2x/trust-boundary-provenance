@@ -334,6 +334,44 @@ def test_qualifier_next_to_a_type_name_is_still_not_constant(kind):
     assert classify_source("x", kind=kind)[0] != TrustTier.CONSTANT
 
 
+@pytest.mark.parametrize("origin", ["not user mode reachable", "not user-mode reachable", "never user mode callable",
+                                    "not user mode visible", "not user mode exposed", "not user mode controllable",
+                                    "not user mode writable", "not user-mode-accessible", "not user mode available",
+                                    "not user-mode-reachable", "not user mode directly reachable",
+                                    "never user-mode directly-callable"])
+def test_bare_negation_before_a_reachability_word_is_not_wire(origin):
+    # A reachability word after "user mode" means the negation governs user mode itself.
+    assert classify_source("x", origin=origin)[0] == TrustTier.UNKNOWN
+
+
+@pytest.mark.parametrize("origin", ["not user mode (kernel only)", "not user mode - kernel only",
+                                    "not user mode\nkernel", "no user mode/kernel", "not user mode\r\nkernel",
+                                    "not user mode | kernel", "not user mode -- kernel only",
+                                    "not user mode [kernel]"])
+def test_bare_negation_before_any_clause_break_is_not_wire(origin):
+    assert classify_source("x", origin=origin)[0] == TrustTier.LOCALLY_DERIVED
+
+
+def test_every_reachability_word_and_break_is_shared_by_both_negation_forms():
+    # One word set and one phrase-end rule: any word that negates "X from user mode"
+    # also negates "user mode X", and every punctuation break (not just a listed few)
+    # ends the phrase. The round-3 keep-wire cases stay wire.
+    import string
+    from trust_boundary_provenance.core import sources
+    for word in sources._USER_MODE_REACH_WORDS:
+        for origin in (f"not {word} from user mode", f"not user mode {word}", f"never user-mode-{word}",
+                       f"no user mode {word}"):
+            assert classify_source("x", origin=origin)[0] == TrustTier.UNKNOWN, origin
+    for char in string.punctuation:
+        if char in "-'_":
+            continue
+        origin = f"not user mode{char} kernel"
+        assert classify_source("x", origin=origin)[0] == TrustTier.LOCALLY_DERIVED, origin
+    for origin in ("not user mode validated", "pointer without user mode probe", "no user mode's probe",
+                   "no user mode-probe", "not user mode directly validated"):
+        assert classify_source("x", origin=origin)[0] == TrustTier.WIRE_UNTRUSTED, origin
+
+
 def test_negated_user_mode_keeps_other_wire_hints_and_clauses():
     assert classify_source("x", origin="kernel-only, never reachable from user mode")[0] == TrustTier.LOCALLY_DERIVED
     assert classify_source("x", origin="IOCTL buffer, never validated")[0] == TrustTier.WIRE_UNTRUSTED

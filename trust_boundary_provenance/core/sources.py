@@ -134,6 +134,9 @@ _C_TYPE_WORDS = frozenset({
 
 _C_WORD = re.compile(r"[a-z_][a-z0-9_]*")
 
+#: Identifiers in their original case, for the typedef-name test.
+_C_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
 #: A negated authentication ("unauthenticated", "non-authenticated", "not
 #: authenticated", "pre-auth") marks a wire value. It is tested before the
 #: authenticated tier because "authenticated" is a substring of "unauthenticated".
@@ -144,9 +147,17 @@ _NEGATED_AUTH = re.compile(r" (?:un|(?:non|not|no|without|pre) )auth")
 #: user-mode input.
 _USER_MODE_HINTS = frozenset({"user mode", "usermode"})
 
-#: A negation before "user mode" within one clause of the raw descriptor text.
+#: A negation that governs the "user mode" phrase directly: a reachability or
+#: access word ("never reachable from user mode", "not accessible from
+#: usermode", "unreachable from user-mode") or a bare negation right before it
+#: ("not from user mode", "no user mode access"). A negation of something else
+#: earlier in the text ("not probed, user mode pointer", "no length check on
+#: buffer from user mode") does not match.
 _NEGATED_USER_MODE = re.compile(
-    r"\b(?:not|never|no|without|unreachable|inaccessible)\b[^.;]*\buser[ _-]?mode")
+    r"\b(?:(?:not|never)\s+(?:[a-z]+\s+)?"
+    r"(?:reachable|accessible|callable|exposed|available|visible|writable|controllable)"
+    r"|unreachable|inaccessible|uncallable)\s+(?:from|by|to|via|in)\s+(?:(?:the|any)\s+)?user[ _-]?mode"
+    r"|\b(?:not|never|no|without)\s+(?:(?:from|by|via|in)\s+)?(?:(?:the|any)\s+)?user[ _-]?mode")
 
 
 def _tokens(text: str) -> str:
@@ -191,11 +202,32 @@ def _has_in_attribute(raw: str) -> bool:
     return _IN_ATTRIBUTE.search(raw.lower()) is not None
 
 
-def _wire_signal(tokens: str, raw: str) -> bool:
-    hints = WIRE_HINTS
-    if _NEGATED_USER_MODE.search(raw.lower()):
-        hints = tuple(hint for hint in WIRE_HINTS if hint not in _USER_MODE_HINTS)
-    return _any_hint(tokens, hints) or _has_in_attribute(raw)
+_OTHER_WIRE_HINTS: Tuple[str, ...] = tuple(hint for hint in WIRE_HINTS if hint not in _USER_MODE_HINTS)
+_USER_MODE_WIRE_HINTS: Tuple[str, ...] = tuple(hint for hint in WIRE_HINTS if hint in _USER_MODE_HINTS)
+
+
+def _wire_signal(tokens: str, *raw_fields: str) -> bool:
+    """Whether ``tokens`` or the raw fields carry a wire hint.
+
+    The user-mode hints are matched only outside negated phrases, and the
+    negation test runs on each raw field (origin, kind, name) on its own, so a
+    negation in one field never cancels "user mode" in another.
+    """
+    if _any_hint(tokens, _OTHER_WIRE_HINTS):
+        return True
+    unnegated = _tokens(" ".join(_NEGATED_USER_MODE.sub(" ", field.lower()) for field in raw_fields))
+    if _any_hint(unnegated, _USER_MODE_WIRE_HINTS):
+        return True
+    return _has_in_attribute(" ".join(raw_fields))
+
+
+def _qualified_type_name(kind_text: str) -> bool:
+    """Whether ``kind_text`` pairs a C qualifier with a type-like identifier."""
+    idents = _C_IDENT.findall(kind_text)
+    if not any(ident.lower() in _C_QUALIFIERS for ident in idents):
+        return False
+    return any(ident.lower().endswith("_t") or any(char.isupper() for char in ident)
+               for ident in idents if ident.lower() not in _C_QUALIFIERS)
 
 
 def _strip_c_qualifiers(kind_text: str) -> str:
@@ -203,15 +235,17 @@ def _strip_c_qualifiers(kind_text: str) -> str:
 
     A demangled prototype gives ``wchar_t const *``; its ``const`` qualifies the
     pointee and says nothing about where the value came from. A qualifier next
-    to any other identifier (``const DWORD``, ``ULONG volatile``) also reads as
-    a C type, so typedef names need no table. A bare ``const`` (no pointer,
-    reference or other word) is left alone: there it is the provenance word
-    itself. The result is used only for the constant and type-token checks; the
-    ``[in]`` attribute test reads the unstripped text.
+    to an identifier that looks like a type name (one with an uppercase letter,
+    such as ``const DWORD`` or ``ULONG volatile``, or one ending in ``_t``) also
+    reads as a C type, so typedef names need no table. A ``const`` with only
+    lowercase provenance words (``const``, ``const value``, ``compile time
+    const``) is left alone: there it is the provenance word itself. The result
+    is used only for the constant and type-token checks; the ``[in]`` attribute
+    test reads the unstripped text.
     """
     words = _C_WORD.findall(kind_text.lower())
     looks_like_type = ("*" in kind_text or "&" in kind_text or any(word in _C_TYPE_WORDS for word in words)
-                       or (len(words) > 1 and any(word in _C_QUALIFIERS for word in words)))
+                       or _qualified_type_name(kind_text))
     if not looks_like_type:
         return kind_text
     return " ".join(word for word in words if word not in _C_QUALIFIERS)
@@ -252,8 +286,7 @@ def classify_source(name: object, kind: object = None, origin: object = None,
     kind_text = _strip_c_qualifiers(raw_kind)
     origin_text = fold_text(origin)
     # The raw kind keeps bracketed attributes ("[in] const wchar_t *") for the
-    # [in] test; the stripped kind feeds the token checks.
-    raw_descriptor = f"{origin_text} {raw_kind}"
+    # [in] and negated user-mode tests; the stripped kind feeds the token checks.
     descriptor = _tokens(f"{origin_text} {kind_text}")
     origin_tokens = _tokens(origin_text)
     name_tokens = _tokens(name_text)
@@ -278,7 +311,7 @@ def classify_source(name: object, kind: object = None, origin: object = None,
         return TrustTier.AUTHENTICATED_CALLER, tuple(reasons)
 
     # Wire: an [in] parameter, a request buffer, an unauthenticated remote value.
-    if _wire_signal(descriptor, raw_descriptor) or _kind_is_wire(kind_text):
+    if _wire_signal(descriptor, origin_text, raw_kind) or _kind_is_wire(kind_text):
         reasons.append("origin or kind marks an unauthenticated wire / [in] value")
         return TrustTier.WIRE_UNTRUSTED, tuple(reasons)
 

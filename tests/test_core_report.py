@@ -259,6 +259,20 @@ def test_plaintext_names_cannot_forge_lines():
     assert any("S  warning: forged2" in line for line in lines)
 
 
+def test_plaintext_other_line_breaks_cannot_forge_lines():
+    for brk in ("\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"):
+        report = analyze_component({"handlers": [
+            {"name": f"H{brk}warning: forged", "address": "0x1",
+             "sources": [{"name": f"S{brk}warning: forged2", "origin": "wire"}],
+             "reaches": [{"source": f"S{brk}warning: forged2", "operation": f"op{brk}warning: forged3",
+                          "guards": [f"G{brk}warning: forged4"]}]},
+        ]}, limits=SMALL)
+        text = plaintext_report(report, f"T{brk}warning: forged5", include_unexposed=True)
+        lines = text.splitlines()
+        assert not any(line.lstrip("- ").startswith("warning: forged") for line in lines), repr(brk)
+        assert lines[0] == "T warning: forged5"
+
+
 def _wide_row(name, reads):
     from trust_boundary_provenance.core.model import BoundaryRead, OperationKind
 

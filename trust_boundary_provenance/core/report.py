@@ -133,9 +133,14 @@ def build_provenance_map(component: Any, *, limits: Limits = DEFAULT_LIMITS,
     return report_to_dict(report)
 
 
+#: Every character ``str.splitlines`` treats as a line boundary (CR, LF, VT, FF,
+#: FS, GS, RS, NEL, LINE SEPARATOR, PARAGRAPH SEPARATOR), mapped to a space.
+_LINE_BREAKS = MappingProxyType(dict.fromkeys(map(ord, "\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"), " "))
+
+
 def _one_line(text: str) -> str:
-    """``text`` with CR and LF folded to spaces, so a name cannot start a new report line."""
-    return text.replace("\n", " ").replace("\r", " ")
+    """``text`` with every line-break character folded to a space, so a name cannot start a new report line."""
+    return text.translate(_LINE_BREAKS)
 
 
 def _escape(text: str) -> str:

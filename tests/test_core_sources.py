@@ -280,6 +280,33 @@ def test_negated_user_mode_is_not_wire(origin):
     assert classify_source("x", origin=origin)[0] != TrustTier.WIRE_UNTRUSTED
 
 
+@pytest.mark.parametrize("origin", ["not probed, user mode pointer", "no length check on buffer from user mode",
+                                    "never validated user mode buffer", "without a probe, usermode address"])
+def test_negation_of_something_else_keeps_user_mode_wire(origin):
+    assert classify_source("x", origin=origin)[0] == TrustTier.WIRE_UNTRUSTED
+
+
+def test_negation_in_one_field_does_not_cancel_user_mode_in_another():
+    assert classify_source("x", kind="user mode pointer", origin="not validated")[0] == TrustTier.WIRE_UNTRUSTED
+    assert classify_source("x", kind="user mode pointer", origin="not reachable from")[0] == TrustTier.WIRE_UNTRUSTED
+
+
+@pytest.mark.parametrize("origin", ["not from user mode", "never directly reachable from user mode",
+                                    "no user mode access", "not callable by any user-mode caller"])
+def test_negation_governing_user_mode_is_not_wire(origin):
+    assert classify_source("x", origin=origin)[0] != TrustTier.WIRE_UNTRUSTED
+
+
+@pytest.mark.parametrize("kind", ["const value", "compile time const", "constant value", "const data"])
+def test_const_with_provenance_words_stays_constant(kind):
+    assert classify_source("x", kind=kind)[0] == TrustTier.CONSTANT
+
+
+@pytest.mark.parametrize("kind", ["const size_t", "const my_handle_t", "const Foo"])
+def test_qualifier_with_a_type_like_name_is_not_constant(kind):
+    assert classify_source("x", kind=kind)[0] != TrustTier.CONSTANT
+
+
 def test_negated_user_mode_keeps_other_wire_hints_and_clauses():
     assert classify_source("x", origin="kernel-only, never reachable from user mode")[0] == TrustTier.LOCALLY_DERIVED
     assert classify_source("x", origin="IOCTL buffer, never validated")[0] == TrustTier.WIRE_UNTRUSTED

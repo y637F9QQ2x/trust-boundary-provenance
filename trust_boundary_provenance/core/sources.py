@@ -152,12 +152,23 @@ _USER_MODE_HINTS = frozenset({"user mode", "usermode"})
 #: usermode", "unreachable from user-mode") or a bare negation right before it
 #: ("not from user mode", "no user mode access"). A negation of something else
 #: earlier in the text ("not probed, user mode pointer", "no length check on
-#: buffer from user mode") does not match.
+#: buffer from user mode") does not match. Without a preposition, a bare
+#: negation counts only when "user mode" ends the phrase (end of text or a
+#: clause break) or names who or what is excluded (an access, caller or code
+#: noun): in "without user mode probe" or "not user mode validated" the
+#: negation governs the following word, so the user-mode hint stays.
+_USER_MODE_ACCESS_NOUNS = (
+    "access", "accessible", "caller", "callers", "code", "input", "inputs", "client", "clients",
+    "process", "processes", "thread", "threads", "application", "applications", "app", "apps",
+    "program", "programs", "component", "components",
+)
 _NEGATED_USER_MODE = re.compile(
     r"\b(?:(?:not|never)\s+(?:[a-z]+\s+)?"
     r"(?:reachable|accessible|callable|exposed|available|visible|writable|controllable)"
     r"|unreachable|inaccessible|uncallable)\s+(?:from|by|to|via|in)\s+(?:(?:the|any)\s+)?user[ _-]?mode"
-    r"|\b(?:not|never|no|without)\s+(?:(?:from|by|via|in)\s+)?(?:(?:the|any)\s+)?user[ _-]?mode")
+    r"|\b(?:not|never|no|without)\s+(?:from|by|via|in)\s+(?:(?:the|any)\s+)?user[ _-]?mode"
+    r"|\b(?:not|never|no|without)\s+(?:(?:the|any)\s+)?user[ _-]?mode"
+    r"(?=\s*(?:$|[,;:.!?)\]]|(?:" + "|".join(_USER_MODE_ACCESS_NOUNS) + r")\b))")
 
 
 def _tokens(text: str) -> str:
@@ -222,12 +233,22 @@ def _wire_signal(tokens: str, *raw_fields: str) -> bool:
 
 
 def _qualified_type_name(kind_text: str) -> bool:
-    """Whether ``kind_text`` pairs a C qualifier with a type-like identifier."""
+    """Whether ``kind_text`` pairs a C qualifier with a type-like identifier.
+
+    Only an identifier right next to a qualifier counts (``const DWORD``,
+    ``ULONG volatile``): a capitalized word elsewhere in a provenance phrase
+    (``Compile time const``) is sentence case, not a typedef name.
+    """
     idents = _C_IDENT.findall(kind_text)
-    if not any(ident.lower() in _C_QUALIFIERS for ident in idents):
-        return False
-    return any(ident.lower().endswith("_t") or any(char.isupper() for char in ident)
-               for ident in idents if ident.lower() not in _C_QUALIFIERS)
+    for index, ident in enumerate(idents):
+        if ident.lower() not in _C_QUALIFIERS:
+            continue
+        for neighbor in idents[max(index - 1, 0):index] + idents[index + 1:index + 2]:
+            if neighbor.lower() in _C_QUALIFIERS:
+                continue
+            if neighbor.lower().endswith("_t") or any(char.isupper() for char in neighbor):
+                return True
+    return False
 
 
 def _strip_c_qualifiers(kind_text: str) -> str:

@@ -307,6 +307,33 @@ def test_qualifier_with_a_type_like_name_is_not_constant(kind):
     assert classify_source("x", kind=kind)[0] != TrustTier.CONSTANT
 
 
+@pytest.mark.parametrize("origin", ["pointer without user mode probe", "no user-mode probe on this pointer",
+                                    "not user mode validated", "never user mode checked",
+                                    "without user mode validation"])
+def test_bare_negation_of_a_following_noun_keeps_user_mode_wire(origin):
+    # The negation governs the word after "user mode" (probe, validated), not user mode itself.
+    assert classify_source("x", origin=origin)[0] == TrustTier.WIRE_UNTRUSTED
+
+
+@pytest.mark.parametrize("origin", ["no user mode access", "not from user mode", "never user mode",
+                                    "no user-mode callers", "not user mode, kernel thread",
+                                    "without any user mode input", "not user-mode accessible"])
+def test_bare_negation_ending_at_user_mode_or_an_access_noun_is_not_wire(origin):
+    # The round-2 case: a negation that governs user mode itself must still cancel the hint.
+    assert classify_source("x", origin=origin)[0] != TrustTier.WIRE_UNTRUSTED
+
+
+@pytest.mark.parametrize("kind", ["Compile time const", "Compile-time const", "Const value", "Constant value"])
+def test_sentence_case_const_phrase_stays_constant(kind):
+    assert classify_source("x", kind=kind)[0] == TrustTier.CONSTANT
+
+
+@pytest.mark.parametrize("kind", ["const DWORD", "ULONG volatile", "Compile const DWORD", "const volatile HANDLE",
+                                  "Foo const"])
+def test_qualifier_next_to_a_type_name_is_still_not_constant(kind):
+    assert classify_source("x", kind=kind)[0] != TrustTier.CONSTANT
+
+
 def test_negated_user_mode_keeps_other_wire_hints_and_clauses():
     assert classify_source("x", origin="kernel-only, never reachable from user mode")[0] == TrustTier.LOCALLY_DERIVED
     assert classify_source("x", origin="IOCTL buffer, never validated")[0] == TrustTier.WIRE_UNTRUSTED

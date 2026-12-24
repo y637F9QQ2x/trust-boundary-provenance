@@ -2,9 +2,9 @@
 
 Trust-Boundary Provenance Map reads a JSON description of a component's
 handlers and builds a per-handler map of where each input comes from and where
-it is used. Every input source gets a trust tier, and every place where an
-untrusted, caller-supplied or unknown source reaches a consuming operation with
-no revalidation in between is listed as a boundary read.
+it is used. Every input source gets a trust tier, and every place where a
+source that is neither locally derived nor constant reaches a consuming
+operation with no revalidation in between is listed as a boundary read.
 
 For each handler the map combines two facts supplied as JSON (written by an
 exporter script that walks the binary in Binary Ninja, by another tool, or by

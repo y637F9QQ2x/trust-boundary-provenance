@@ -2,9 +2,9 @@
 
 Trust-Boundary Provenance Map reads a JSON description of a component's
 handlers and builds a per-handler map of where each input comes from and where
-it is used. Every input source gets a trust tier, and every place where a
-less-trusted source reaches a consuming operation with no check in between is
-listed as a boundary read.
+it is used. Every input source gets a trust tier, and every place where an
+untrusted, caller-supplied or unknown source reaches a consuming operation with
+no revalidation in between is listed as a boundary read.
 
 For each handler the map combines two facts supplied as JSON (written by an
 exporter script that walks the binary in Binary Ninja, by another tool, or by
@@ -105,8 +105,9 @@ Accepted keys and aliases (the first spelling present wins):
 | reach | `revalidation` | | the guard that revalidates this edge |
 | reach | `guards` | | list of guard operations on the path |
 
-A file holds one component. A top-level JSON array, or a component without a
-`handlers` key, is reported with a warning instead of being analyzed as empty.
+A file holds one component. A top-level JSON array is refused with an error, and
+a component without a `handlers` key is reported with a warning, so neither is
+analyzed as empty.
 
 ## Usage
 
@@ -124,8 +125,8 @@ Run the commands from the `Plugins > Trust-Boundary Provenance Map` menu:
   writes the full map as JSON for the component data stored in this view's metadata.
 
 Each report ranks exposed handlers first (by score; within a score, by the number
-of boundary reads, then a known tier before `unknown`, then the name). It opens
-with a table of the exposure verdict, score and worst tier per handler, followed
+of boundary reads, then a known tier before `unknown`, then the name). It gives
+a table of the exposure verdict, score and worst tier per handler, followed
 by a detail section per handler: the sources with their tiers and reasons, each
 boundary read and revalidated read as `source (tier) -> operation [family]`, the
 unresolved sources, and the notes. The JSON export keeps the input order and
@@ -179,8 +180,8 @@ The analysis is bounded so hostile or oversized input cannot hang it:
   the key table above). The family is shown for grouping and does not change the
   verdict.
 - A forward-reach whose `source` names no declared source (a typo or a case
-  mismatch) is tiered `unknown`. The report adds a note naming it, and a declared
-  name that matches it case-insensitively, but does not rebind it.
+  mismatch) is tiered `unknown`. The report adds a note that names it and any
+  declared name that matches it case-insensitively, but does not rebind it.
 - With `Treat unestablished provenance as untrusted` off, `unknown` sources are
   not boundary tiers: their reads are listed as trusted reads and their JSON
   `is_boundary` / `is_boundary_read` flags are false.

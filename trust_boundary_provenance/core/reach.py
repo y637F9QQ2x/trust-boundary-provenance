@@ -1,8 +1,8 @@
 """Forward-reach a classified source to its consuming operations and compose the map.
 
-This module turns the facts the research workflow supplies per handler, the
-input sources (classified by :mod:`.sources`) and the forward-reach edges from
-each source to a consuming operation, into the per-handler provenance map: one
+This module turns the facts supplied per handler, the input sources (classified
+by :mod:`.sources`) and the forward-reach edges from each source to a consuming
+operation, into the per-handler provenance map: one
 :class:`.model.HandlerRow` carrying every source with its trust tier and every
 boundary read (a boundary-tier source consumed with no intervening
 revalidation).
@@ -13,9 +13,6 @@ re-authentication, a sanitizer, or a bounds / canonicalization check. The caller
 may state it directly (``revalidated: true``) or list the intervening guard
 operations (``guards: [...]``) for the core to classify against the built-in
 revalidation table.
-
-The analysis is detection only: it maps where untrusted data is consumed without
-revalidation. It emits no exploit and performs no action.
 """
 
 from __future__ import annotations
@@ -397,12 +394,11 @@ def _source_tiers(sources: Tuple[SourceInfo, ...]) -> Tuple[Mapping[str, TrustTi
 
     A forward-reach edge names its source by name, so when two sources share a
     name the lookup is ambiguous. Resolving it to the *least*-trusted tier (the
-    lowest :func:`~.model.tier_rank`) is the only safe triage choice: a
-    wire-untrusted source must never be masked by a same-named trusted one. It
-    is also order-independent, where a last-writer-wins dict was not. The second
-    return value is ``True`` when at least one name mapped to sources of
-    differing tiers, so the caller can record the ambiguity instead of hiding
-    it.
+    lowest :func:`~.model.tier_rank`) means a wire-untrusted source is never
+    masked by a same-named trusted one, and the result does not depend on the
+    order of the sources. The second return value is ``True`` when at least one
+    name mapped to sources of differing tiers, so the caller can record the
+    ambiguity instead of hiding it.
     """
     tiers: dict = {}
     ambiguous = False

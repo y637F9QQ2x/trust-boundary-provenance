@@ -30,8 +30,8 @@ _ATOMS = [
     "memcpy", "AccessCheck", "CreateFileW", "conformant_string", "ulong", "[in]",
     "wire-recv", "token", "impersonate", "\n", "a|b", "A" * 300,
     "wire-untrusted", "authenticated-caller", "locally-derived",
-    # Oversized scalars that bypass json's literal guard on the orchestrator dict
-    # path: a huge int (past CPython's 4300-digit int-to-str limit), its
+    # Oversized scalars that bypass json's literal guard when a caller passes a
+    # dict directly: a huge int (past CPython's 4300-digit int-to-str limit), its
     # negation, a huge hex-string int, and an over-length plain string. The
     # analyzer must fold or reject these, never crash str() with a ValueError.
     10 ** 5000, -(10 ** 5000), "0x" + "f" * 5000, "A" * 20000,
@@ -134,18 +134,17 @@ def test_deeply_nested_handler_values_are_bounded():
 
 
 def test_dos_shaped_input_is_bounded_functionally():
-    # DEFAULT (always runs): an aliased, compact object graph that presents a
-    # large guard list on every edge of every handler would, without an
-    # aggregate work budget, do handlers x edges x guards work. The budget bounds
-    # the total and refuses it with LimitError instead of hanging. This is the
-    # functional DoS guarantee, asserted without any clock.
+    # Always runs: an aliased, compact object graph that presents a large guard
+    # list on every edge of every handler would, without an aggregate work
+    # budget, do handlers x edges x guards work. The budget bounds the total and
+    # refuses it with LimitError instead of hanging. No clock is read here.
     limits = Limits(max_handlers=65536, max_sources=8, max_reaches=4096, max_name_len=128, max_work=50000)
     edge = {"source": "A", "operation": "memcpy", "guards": ["zz%d" % i for i in range(1000)]}
     handler = {"name": "H", "sources": [{"name": "A", "origin": "wire [in]"}], "reaches": [edge] * 1000}
     with pytest.raises(LimitError):
         build_provenance_map({"handlers": [handler] * 1000}, limits=limits)
 
-    # OPT-IN wall-clock budget (TRUST_BOUNDARY_PROVENANCE_PERF): a realistically
+    # Opt-in wall-clock budget (TRUST_BOUNDARY_PROVENANCE_PERF): a realistically
     # sized component that stays within the default budget must complete
     # quickly. Gated so shared CI runners never fail on timing (see the
     # README Development section).

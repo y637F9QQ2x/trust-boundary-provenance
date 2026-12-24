@@ -1,10 +1,10 @@
-"""Render a :class:`.model.Report` as JSON (for the orchestrator) and Markdown (for the UI).
+"""Render a :class:`.model.Report` as JSON (for export and callers) and Markdown (for the UI).
 
-:func:`build_provenance_map` is the single entry point the orchestrator wraps:
-it takes the supplied Binary Ninja analysis data for one component and returns a
-plain JSON-serializable dict, the reusable per-handler source-tiering and
-boundary-read map. No bytes are parsed; the function is pure composition over the
-facts the caller supplies.
+:func:`build_provenance_map` is the single entry point for direct callers of the
+core (bn-orchestrator-mcp wraps it): it takes the supplied Binary Ninja analysis
+data for one component and returns a plain JSON-serializable dict, the
+per-handler source-tiering and boundary-read map. No bytes are parsed; the
+function is pure composition over the facts the caller supplies.
 """
 
 from __future__ import annotations
@@ -125,8 +125,8 @@ def build_provenance_map(component: Any, *, limits: Limits = DEFAULT_LIMITS,
                          treat_unknown_as_untrusted: bool = True) -> Dict[str, Any]:
     """Build the per-handler trust-tier and boundary-read map for one component.
 
-    This is the orchestrator tool entry point (requirement ``bn_analysis``: the
-    caller supplies the per-handler sources and forward-reach edges). Returns a
+    This is the entry point bn-orchestrator-mcp wraps; the caller supplies the
+    per-handler sources and forward-reach edges. Returns a
     JSON-serializable dict; raises :class:`.errors.ParseError` on malformed input.
     """
     report = analyze_component(component, limits=limits,

@@ -1,8 +1,8 @@
 """Pure-Python core of Trust-Boundary Provenance Map (no Binary Ninja, no I/O, stdlib only).
 
-The public surface is :func:`build_provenance_map` (the orchestrator entry
-point) and :func:`analyze_component` (which returns the structured
-:class:`~trust_boundary_provenance.core.model.Report`).
+The public surface is :func:`build_provenance_map` (the entry point
+bn-orchestrator-mcp wraps) and :func:`analyze_component` (which returns the
+structured :class:`~trust_boundary_provenance.core.model.Report`).
 """
 
 from __future__ import annotations

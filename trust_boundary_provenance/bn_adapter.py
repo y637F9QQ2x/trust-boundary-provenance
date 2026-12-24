@@ -2,13 +2,12 @@
 
 This module and ``plugin.py`` are the only ones that import ``binaryninja``.
 
-Trust-Boundary Provenance Map is a ``bn_analysis`` plugin: it consumes the
-structured analysis the research workflow exports from Binary Ninja (per handler,
-the input sources with their provenance signals and the forward-reach edges to
-each consuming operation), it does not parse the binary's bytes itself. This
-adapter therefore only reads that exported JSON (from a file the user picks or
-from a view-metadata key the workflow writes), hands it to the pure core, and
-shows or writes the result; the core makes every decision.
+Trust-Boundary Provenance Map does not parse the binary's bytes. It consumes a
+JSON description of a component's handlers (per handler, the input sources with
+their provenance signals and the forward-reach edges to each consuming
+operation). This adapter therefore only reads that JSON (from a file the user
+picks or from a view-metadata key a script can write), hands it to the pure
+core, and shows or writes the result; the core makes every decision.
 """
 
 from __future__ import annotations
@@ -35,7 +34,7 @@ __all__ = [
 ]
 
 LOGGER_NAME = "Trust-Boundary Provenance Map"
-#: View-metadata key the research workflow may write the exported component data under.
+#: View-metadata key the plugin reads the component data from.
 METADATA_KEY = "trust_boundary_provenance.component"
 #: Hard cap on the size of a component JSON file the plugin will read (16 MiB).
 MAX_FILE_BYTES = 16 * 1024 * 1024

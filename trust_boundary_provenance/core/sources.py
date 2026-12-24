@@ -1,8 +1,8 @@
 """Classify one input source into a graded trust tier.
 
 A source is placed in one of four ordered tiers (plus ``UNKNOWN`` when its
-provenance is not established), using exactly the signals the research workflow
-can supply from Binary Ninja per source: an explicit ``tier`` the caller already
+provenance is not established), using exactly the signals the input JSON can
+carry per source: an explicit ``tier`` the caller already
 decided, a free-text ``origin`` descriptor (where the value came from: a wire
 receive buffer, an authenticated-caller query, a local computation, a literal),
 a type / NDR ``kind`` descriptor, the source ``name``, and whether a constant

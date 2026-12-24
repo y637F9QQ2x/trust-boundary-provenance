@@ -1,7 +1,7 @@
 """Bounded coercion of caller-supplied JSON scalars to text and integers.
 
-This centralizes the single hazard every analysis stage shares. Through the
-orchestrator ``bn_analysis`` entry point the caller hands the core a plain
+This centralizes the single hazard every analysis stage shares. When the core
+is called directly (bn-orchestrator-mcp does this), the caller hands it a plain
 Python dict, which (unlike a value that passed through :mod:`json`, whose own
 parser caps integer literals) may hold an arbitrarily large integer or an
 oversized string. CPython caps ``int``-to-``str`` conversion at
@@ -51,8 +51,7 @@ def _decimal_digit_upper_bound(value: int) -> int:
     Each decimal digit carries at least three bits (``2 ** 3 == 8 < 10``), so
     ``bit_length // 3 + 1`` can never understate the decimal-digit count. This
     lets a caller reject an oversized integer before any ``str()`` is attempted,
-    which is the whole point: ``str()`` on an int past CPython's digit limit
-    raises ``ValueError``.
+    because ``str()`` on an int past CPython's digit limit raises ``ValueError``.
     """
     return value.bit_length() // 3 + 1
 
@@ -101,10 +100,10 @@ def bounded_text(value: Any, max_len: int, where: Optional[str] = None) -> str:
     """Coerce a JSON scalar to text, rejecting oversize input with ``ParseError``.
 
     ``None`` and container values fold to ``""`` (the field is treated as
-    absent, matching how the core has always handled a missing field). An
-    integer too large to render within ``max_len`` digits, or a string longer
-    than ``max_len`` characters, raises :class:`.errors.ParseError` rather than
-    being silently truncated or crashing inside ``str()``.
+    absent, like a missing field). An integer too large to render within
+    ``max_len`` digits, or a string longer than ``max_len`` characters, raises
+    :class:`.errors.ParseError` rather than being silently truncated or crashing
+    inside ``str()``.
     """
     if value is None:
         return ""

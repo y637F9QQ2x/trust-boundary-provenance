@@ -4,10 +4,10 @@ Every value here is frozen and holds only plain data (strings, integers,
 enumeration members and tuples), so a row can be compared, hashed and turned
 into JSON without surprises, and nothing in the core keeps mutable state.
 
-The central idea is a graded trust taxonomy. Each input source of a handler is
-placed in one of four ordered trust tiers (plus an explicit ``UNKNOWN`` for a
-source whose provenance the supplied analysis does not establish); a source
-consumed at an operation with no intervening revalidation is a *boundary read*.
+Each input source of a handler is placed in one of four ordered trust tiers
+(plus an explicit ``UNKNOWN`` for a source whose provenance the supplied
+analysis does not establish); a source consumed at an operation with no
+intervening revalidation is a *boundary read*.
 """
 
 from __future__ import annotations
@@ -58,8 +58,8 @@ _TIER_ORDER = (
 _TIER_RANK = MappingProxyType({tier: rank for rank, tier in enumerate(_TIER_ORDER)})
 
 #: Tiers at or below a trust boundary: a source here reaching a consumer with no
-#: intervening revalidation is a boundary read worth a human look. ``UNKNOWN`` is
-#: included because an unestablished provenance cannot be assumed trusted.
+#: intervening revalidation is a boundary read. ``UNKNOWN`` is included because
+#: an unestablished provenance cannot be assumed trusted.
 BOUNDARY_TIERS: Tuple[TrustTier, ...] = (
     TrustTier.WIRE_UNTRUSTED,
     TrustTier.AUTHENTICATED_CALLER,
@@ -79,13 +79,10 @@ def tier_rank(tier: TrustTier) -> int:
 
 
 class OperationKind(enum.Enum):
-    """A coarse family for a consuming operation, for display and grouping.
+    """Coarse family of a consuming operation, used for display and grouping only.
 
-    This is descriptive metadata on a boundary read, not the artifact's verdict:
-    the verdict is driven by the source tier and whether a revalidation
-    intervenes, not by the operation family. The families are deliberately
-    generic (not a control-flow or path sink taxonomy) so the map stays a
-    source-provenance substrate rather than a sink detector.
+    The verdict depends on the source tier and on whether a revalidation
+    intervenes.
     """
 
     COMPARISON = "comparison"
@@ -186,7 +183,7 @@ class HandlerRow:
 
     @property
     def is_exposed(self) -> bool:
-        """Whether this handler has an unrevalidated boundary read worth a look."""
+        """Whether this handler has at least one unrevalidated boundary read."""
         return self.exposure in (Exposure.UNVALIDATED_WIRE, Exposure.UNVALIDATED_CALLER)
 
 

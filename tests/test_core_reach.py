@@ -334,7 +334,7 @@ def test_work_budget_allows_realistic_input():
     assert len(report.rows) == 200
 
 
-# --- regression tests for the audit fixes -----------------------------------------------------
+# --- worst tier, negated guards, auto names, per-token budget, addresses, progress -------------
 
 from trust_boundary_provenance.core import reach as _reach  # noqa: E402
 
@@ -462,7 +462,7 @@ def test_progress_callback_is_called_per_handler_and_may_abort():
         analyze_component({"handlers": [_handler(name=str(i)) for i in range(3)]}, limits=SMALL, progress=stop)
 
 
-# --- reviewed improvements: Windows guard table, dangling reaches, missing handlers, budget ---
+# --- Windows guard table, dangling reaches, missing handlers, budget ---
 
 
 @pytest.mark.parametrize("name", [

@@ -35,8 +35,8 @@ revalidation is an access check, a re-authentication, a sanitizer, or a bounds
 or canonicalization check. The map covers every handler in the input.
 
 The plugin reads only the supplied JSON, never the binary's bytes. Its output is
-the report window, an exported JSON file and log messages; it makes no network
-connection. It runs on Windows, Linux and macOS.
+the report window or a message box, an exported JSON file and log messages; it
+makes no network connection. It runs on Windows, Linux and macOS.
 
 ## Installation
 

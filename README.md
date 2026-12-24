@@ -1,17 +1,17 @@
 # Trust-Boundary Provenance Map
 
-Trust-Boundary Provenance Map turns structured handler analysis into a reusable
-per-handler map of input-source trust and boundary reads. For every handler of a
-component it does the first move of a trust-boundary audit: find the untrusted
-data, label its trust level, and see where it is consumed without being checked
-again.
+Trust-Boundary Provenance Map reads a JSON description of a component's
+handlers and builds a per-handler map of where each input comes from and where
+it is used. Every input source gets a trust tier, and every place where a
+less-trusted source reaches a consuming operation with no check in between is
+listed as a boundary read.
 
-For each handler it composes two facts supplied as JSON (written by an exporter
-script that walks the binary in Binary Ninja, by another tool, or by hand; see
-"Input format"):
+For each handler the map combines two facts supplied as JSON (written by an
+exporter script that walks the binary in Binary Ninja, by another tool, or by
+hand; see "Input format"):
 
 1. the input sources, each classified into one of four ordered trust tiers from
-   its provenance signals (an explicit tier, a free-text origin, a type / NDR
+   its provenance signals (an explicit tier, a free-text origin, a type or NDR
    descriptor, the name, and whether a constant value is attached); and
 2. the forward-reach from each source to its consuming operations, with a flag
    for whether a revalidation intervenes on the path.
@@ -26,17 +26,17 @@ The four trust tiers, from least to most trusted:
 | `constant` | a compile-time literal or immediate |
 
 A source whose provenance the supplied analysis does not establish is placed in
-an explicit `unknown` tier, treated conservatively as a boundary tier by default.
+an explicit `unknown` tier. It counts as a boundary tier while
+`trust_boundary_provenance.treatUnknownAsUntrusted` is on, which is the default.
 
 A **boundary read** is a boundary-tier source (wire-untrusted, authenticated-caller
-or unknown) consumed at an operation with no intervening revalidation, where a
-revalidation is an access check, a re-authentication, a sanitizer, or a
-bounds / canonicalization check. The map reports that across every handler
-present, not a fixed list of known functions.
+or unknown) consumed at an operation with no intervening revalidation. A
+revalidation is an access check, a re-authentication, a sanitizer, or a bounds
+or canonicalization check. The map covers every handler in the input.
 
-The analysis is detection only. It maps where untrusted data is consumed without
-revalidation and emits no exploit or action. It parses no bytes: it consumes the
-analysis data the caller supplies, so it runs offline on any platform.
+The plugin reads only the supplied JSON, never the binary's bytes. Its output is
+the report window, an exported JSON file and log messages; it makes no network
+connection. It runs on Windows, Linux and macOS.
 
 ## Installation
 
@@ -105,8 +105,8 @@ Accepted keys and aliases (the first spelling present wins):
 | reach | `revalidation` | | the guard that revalidates this edge |
 | reach | `guards` | | list of guard operations on the path |
 
-A file holds one component; a top-level JSON array, or a component with no
-`handlers` key, is reported as such rather than analyzed silently as empty.
+A file holds one component. A top-level JSON array, or a component without a
+`handlers` key, is reported with a warning instead of being analyzed as empty.
 
 ## Usage
 
@@ -124,23 +124,23 @@ Run the commands from the `Plugins > Trust-Boundary Provenance Map` menu:
   writes the full map as JSON for the component data stored in this view's metadata.
 
 Each report ranks exposed handlers first (by score; within a score, by the number
-of boundary reads, then a known tier before `unknown`, then the name) and gives a
-table of the exposure verdict, score and worst tier per handler, followed by a
-detail section per handler: the sources with their tiers and reasons, each
+of boundary reads, then a known tier before `unknown`, then the name). It opens
+with a table of the exposure verdict, score and worst tier per handler, followed
+by a detail section per handler: the sources with their tiers and reasons, each
 boundary read and revalidated read as `source (tier) -> operation [family]`, the
 unresolved sources, and the notes. The JSON export keeps the input order and
 carries the same data.
 
 ### Exposure verdicts
 
-| Verdict | Meaning |
-| --- | --- |
-| `unvalidated-wire` | a wire-untrusted (or unknown) source is consumed with no intervening revalidation |
-| `unvalidated-caller` | an authenticated-caller source is consumed with no intervening revalidation |
-| `unresolved` | a boundary-tier source is present, but no forward-reach was supplied to confirm a consumer |
-| `revalidated` | every boundary-tier source is revalidated before it is consumed |
-| `trusted-only` | only locally-derived or constant sources |
-| `no-source` | no input sources enumerated for this handler |
+| Verdict | Score | Meaning |
+| --- | --- | --- |
+| `unvalidated-wire` | 90 | a wire-untrusted (or unknown) source is consumed with no intervening revalidation |
+| `unvalidated-caller` | 60 | an authenticated-caller source is consumed with no intervening revalidation |
+| `unresolved` | 30 | a boundary-tier source is present, but no forward-reach was supplied to confirm a consumer |
+| `revalidated` | 15 | every boundary-tier source is revalidated before it is consumed |
+| `trusted-only` | 5 | only locally-derived or constant sources |
+| `no-source` | 0 | no input sources enumerated for this handler |
 
 ## Settings
 
@@ -167,22 +167,20 @@ The analysis is bounded so hostile or oversized input cannot hang it:
 
 ## Limitations
 
-- The quality of the map depends on the accuracy of the supplied analysis: the
-  handler-to-source mapping, the provenance signals, the forward-reach and the
-  intervening guards are all taken as given. The plugin composes those facts, it
-  does not recover them from the binary.
-- The trust tier is inferred from the supplied `origin`, `kind` and `name`
-  signals. A source with no provenance signal is placed in the `unknown` tier
-  rather than being guessed into a graded tier.
-- Revalidation detection recognizes the common access-check, re-authentication,
-  sanitizer and bounds / canonicalization operations; an unrecognized guard is
-  not treated as a revalidation unless the caller sets `revalidated` directly.
-- The operation family on a boundary read is descriptive metadata; the verdict
-  is driven by the source tier and whether a revalidation intervenes, not by the
-  operation family.
+- The plugin takes the handler-to-source mapping, the provenance signals, the
+  forward-reach edges and the intervening guards as given and recovers none of
+  them from the binary, so the map is as accurate as that input.
+- Revalidation detection matches guard names against a built-in table
+  (`REVALIDATION_OPS` in `trust_boundary_provenance/core/reach.py`, for example
+  `SeAccessCheck`, `AccessCheck`, `CheckTokenMembership`, `RpcImpersonateClient`,
+  `PathCanonicalize` and `CheckLength`). A guard that is not in the table counts
+  as a revalidation only when the caller sets `revalidated` directly.
+- Each boundary read also names the consuming operation's family (`op_kind`, see
+  the key table above). The family is shown for grouping and does not change the
+  verdict.
 - A forward-reach whose `source` names no declared source (a typo or a case
-  mismatch) is tiered `unknown`; the report adds a note naming it (and a declared
-  name that matches it case-insensitively), but does not rebind it.
+  mismatch) is tiered `unknown`. The report adds a note naming it, and a declared
+  name that matches it case-insensitively, but does not rebind it.
 - With `Treat unestablished provenance as untrusted` off, `unknown` sources are
   not boundary tiers: their reads are listed as trusted reads and their JSON
   `is_boundary` / `is_boundary_read` flags are false.
@@ -250,7 +248,7 @@ Opt-in environment variables for the tests:
 
 ## License
 
-MIT. Third-party material kept in this repository, each under its own notice:
+Third-party material kept in this repository, each under its own notice:
 
 - `.github/workflows/release.yml` is copied unmodified from the Binary Ninja
   sample plugin (`Vector35/sample_plugin`, MIT); see `.github/PROVENANCE.md`.
